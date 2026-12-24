@@ -19,6 +19,12 @@
     roles.agent = { count = 2; memory = 1024; };
   };
 
+  fleets.kubeadm = {
+    blueprints = [ "kubeadm" ];
+    roles.control.data.size = 5;
+    roles.worker = { count = 2; memory = 1024; kubeadm.runtimeClasses = [ "gvisor" ]; };
+  };
+
   fleets.etcd = {
     blueprints = [ "etcd" ];
     count = 3;

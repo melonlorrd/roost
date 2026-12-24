@@ -37,11 +37,12 @@ flowchart LR
 | `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, later templates |
 | `images.nix` | the pinned Ubuntu image |
 | `lib/` | the steps above, `default.nix` (`mkProject`), `test.nix` (`mkTest`) and `util.nix` (merging cloud-config) |
-| `blueprints/` | built-in blueprints, one file each, found by file name |
+| `blueprints/` | built-in blueprints, one file or folder each, found by name |
 | `scripts/roost.py` | the CLI and VM lifecycle |
 | `scripts/roost_test.py` | the test driver, which imports `roost.py` |
 | `scripts/roost-switch.py` | the Ethernet switch behind private networks |
 | `examples/` | this repo's own project |
+| `tests/` | tests of the blueprints, built with `mkTest` |
 
 `roost.py` passes its state folder and project around in one `ctx` value instead of module globals, so that the test driver can import it and never has to duplicate it. A comment in `roost.py` lists what `ctx` holds.
 
@@ -96,6 +97,36 @@ A blueprint is one Nix file:
 
 A project adds its own under `blueprints.<name>`, which also replaces a built-in one of that name. A role's blueprints are added to its fleet's. Use `node.addr` to refer to another node: it is the private address in a fleet and the static address, or null, for a single VM.
 
+### kubeadm
+
+[README.md](README.md#kubeadm) describes the settings. The core, `blueprints/kubeadm/default.nix`, must not know any runtime, runtime class or CNI by name. Each is a file in the folder `runtime`, `runtimeClass` or `cni`, and a project adds its own with `kubeadm.components.<folder>.<name>`. Such a file is a function that gets `lib`, `pkgs`, `node`, `kubernetesVersion`, `download` and what the project sets in `componentArgs.<name>`. It returns cloud-config, `artifacts`, and these keys:
+
+| Kind | Keys |
+|---|---|
+| `runtime` | `service`; `socket`; `scope`, the prefix of its systemd scopes; `importImage`, a command that takes a tar file. It gets `classConfig`, which belongs in its configuration. It needs an artifact of its own name that contains the folder `cni` with the standard CNI plugins |
+| `runtimeClass` | one key for each runtime it supports, such as `containerd`, with the text to add to that runtime's configuration |
+| `cni` | `manifest`, a file to apply, or null. It gets `podSubnet` |
+
+`download` puts several files under one hash. Container images belong there too, in `images/node` or `images/control`, so that nodes pull nothing while they set up. Programs in an artifact's `bin` are linked into the guest's `PATH`.
+
+```mermaid
+flowchart LR
+  images["import images"] --> done{"set up before?"}
+  done -->|"no, first control plane"| init["kubeadm init,<br/>CNI, runtime classes"] --> kubelet["start kubelet"]
+  done -->|"no, other nodes"| join["kubeadm join,<br/>retried until it works"] --> kubelet
+  done -->|yes| kubelet
+```
+
+- kubeadm's default service range contains the private network, `10.100.0.0/16`, and so does Cilium's default pod range. Keep new ranges clear of it.
+- The API's name, `<fleet>-api`, is in `/etc/hosts` with the address of every control plane. Programs try them in order, so no load balancer is needed.
+- `/etc/kubernetes`, `/var/lib/etcd` and `/var/lib/kubelet` are bind mounts from the data disk if there is one, which makes a rebuild look like a restart.
+- Containers get 10 seconds to stop at shutdown. The API server would otherwise take longer than `roost stop` waits.
+- CRI-O can't import images, so its bundle includes Ubuntu's `skopeo`.
+- gVisor on CRI-O runs `runsc` through a small wrapper. Its containerd shim, which gVisor's guide suggests, doesn't work with CRI-O 1.37.5: gVisor 20261214.0 and 20261221.0 speak a newer version of the protocol, and 20261123.0 rejects CRI-O's UTS namespaces.
+- The default Kubernetes version has to be one that CRI-O has released too.
+
+Kata Containers could be the next runtime class. It needs `--nested`.
+
 ### Tests
 
 [README.md](README.md#tests) describes `mkTest`. It evaluates the project like `mkProject`, with static addresses removed because two runs at once can't share one, and passes the built VMs to the driver.
@@ -134,20 +165,6 @@ These come from the source of krunkit 1.3.2 and libkrun 1.19.4, the docs of vmne
 - Memory is limited to 61440 MiB. Ubuntu doesn't boot with 512 MiB. `--nested` needs an M3 or newer.
 - The virtio GPU is always on and Ubuntu has drivers for it, but Vulkan (Venus) fails: the guest has 4 KiB pages, macOS maps memory in 16 KiB units, and libkrun rejects the mapping.
 
-## Planned: kubeadm
-
-This blueprint is a test cluster whose parts can be swapped. Settings can differ per role, so one cluster can mix runtimes and GPU nodes.
-
-| Setting | Values |
-|---|---|
-| `runtime` | `containerd` (default) or `crio`. CRI-O must match the Kubernetes minor version, so default to a version that both support |
-| `runtimeClasses` | extra OCI runtimes, installed on the node and registered as a `RuntimeClass`: first `gvisor`, later `crun` and `kata`, which needs `--nested` |
-| `cni` | `flannel` (default), `calico`, `cilium` or `none` |
-| `certs` | lifetimes of certificates and the CA, key algorithm, and rotation of kubelet serving certificates. Lifetimes can be short, so a test can watch expiry and renewal |
-| `gpu` | `none` (default), `fake` (simulated devices that can't compute) or `virtio` (the real virtio GPU, Vulkan only), with a device count |
-
-`clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration` and `kubeProxyConfiguration` are merged last into the generated config, so every upstream option stays reachable. Each runtime, runtime class and CNI is its own small file, and adding one, also from a project, must not require editing the core of the blueprint.
-
 ## Build order
 
 Finish and verify each phase before starting the next.
@@ -155,8 +172,8 @@ Finish and verify each phase before starting the next.
 1. Single VMs: done.
 2. Fleets, the private network, and the k3s, etcd, Valkey and OpenSearch blueprints: done.
 3. `mkTest`, with the driver, isolation between runs, tunnels and cleanup: done.
-4. kubeadm: containerd and flannel with one control plane, then certificate rotation, gVisor, CRI-O and the other CNIs, then several control planes. Each option comes with an `mkTest` test.
-5. GPU: simulated GPUs in kubeadm, then the virtio GPU, ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
+4. kubeadm, with both runtimes, gVisor and crun, all CNIs, certificate rotation and several control planes: done.
+5. GPU: a kubeadm setting `gpu`, per role, with a device count: `none` (default), `fake` (simulated devices that can't compute), then `virtio` (the real virtio GPU, Vulkan only), ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
 6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test.
 
 ## Verifying work
@@ -166,6 +183,7 @@ New files must be added with `git add` before the flake can see them. Start with
 - For a VM: `up`, `ssh`, `stop`, `up`, `rebuild` (a file in `/data` survives) and `destroy --data`.
 - For a fleet: `up`, the service itself from the Mac, a restart of the whole fleet, and `rebuild` of a single node.
 - For `mkTest`, from a separate flake: a pass exits with 0, a failed assertion exits with 1 and saves logs, Ctrl-C leaves nothing running at any moment, also in the first second while VMs are booting, two runs at once both pass, and `--keep` works.
+- For kubeadm: `nix run .#tests.kubeadm-<name>`, with the names in `tests/kubeadm.nix`. A new option comes with a test.
 
 Afterwards look for leftovers with `pgrep -fl 'krunkit|vmnet-|roost-switch'`, and only kill processes that you started. Independent checks can run in parallel, but add up the guests' memory first. Report what you actually ran, and say so if something failed or was skipped.
 

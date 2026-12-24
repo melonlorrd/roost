@@ -20,5 +20,8 @@
       mkProject = import ./lib { inherit nixpkgs roost; };
       mkTest = import ./lib/test.nix { inherit lib pkgs roost mkProject python tools; };
     in
-    mkProject ./examples // { lib = { inherit mkProject mkTest; }; };
+    lib.recursiveUpdate (mkProject ./examples) {
+      lib = { inherit mkProject mkTest; };
+      legacyPackages.aarch64-darwin.tests = import ./tests/kubeadm.nix { inherit lib pkgs mkTest; };
+    };
 }

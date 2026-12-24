@@ -77,6 +77,7 @@ A blueprint is a reusable piece of setup that `up` waits for. It works on a VM, 
 | Blueprint | What you get | Main settings |
 |---|---|---|
 | `k3s` | Kubernetes. The role `agent` makes agents, any other role makes servers | `version`, `token`, `extraConfig` |
+| `kubeadm` | Kubernetes with [parts you can swap](#kubeadm). The role `control` makes control planes, any other role makes workers | `version`, `runtime`, `runtimeClasses`, `cni`, `certs` |
 | `etcd` | A cluster of all nodes | `version`, `extraConfig` |
 | `valkey` | One primary, the rest replicas | `maxmemory`, `extraConfig` |
 | `opensearch` | A cluster without the security plugin; give nodes 2 GB or more | `nodeRoles`, `heap`, `extraConfig` |
@@ -91,6 +92,45 @@ You can write your own. [examples/hello.nix](examples/hello.nix) is a complete o
   vms.web = { blueprints = [ "hello" ]; hello.greeting = "hi"; };
 }
 ```
+
+## kubeadm
+
+`k3s` is the quicker way to a cluster. `kubeadm` is for testing against a particular setup of Kubernetes, because you choose its parts. This cluster has three control planes, workers with two different runtimes, and certificates that expire after an hour:
+
+```nix
+fleets.k8s = {
+  blueprints = [ "kubeadm" ];
+  kubeadm = {
+    cni = "cilium";
+    certs = { validity = "1h"; kubeletServing = true; };
+  };
+  roles.control = { count = 3; data.size = 5; };
+  roles.worker = { count = 2; kubeadm.runtimeClasses = [ "gvisor" ]; };
+  roles.crio.kubeadm.runtime = "crio";
+};
+```
+
+| Setting | Values |
+|---|---|
+| `runtime` | `containerd` (default) or `crio` |
+| `runtimeClasses` | `gvisor`, `crun`. Each is registered as a `RuntimeClass`, and its pods go to the nodes that have it |
+| `cni` | `flannel` (default), `calico`, `cilium`, or `none`, which leaves nodes `NotReady` until you install one |
+| `certs.validity`, `certs.caValidity` | Lifetimes, such as `"1h"` |
+| `certs.algorithm` | Such as `"ECDSA-P256"` |
+| `certs.kubeletServing` | `true` lets the cluster's CA sign the kubelets' serving certificates |
+| `version`, `hash` | Kubernetes release |
+| `componentArgs` | Versions and arguments of the parts, such as `containerd = { version = "..."; hash = "..."; }` or `cilium.values = { ... }` for Helm |
+| `components` | Your own [runtimes, runtime classes and CNIs](AGENTS.md#kubeadm) |
+
+`runtime`, `runtimeClasses`, `version` and `kubeletConfiguration` can differ between roles. The other settings belong to the whole cluster, so set them on the fleet. For anything else, `clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration` and `kubeProxyConfiguration` are merged into [kubeadm's own configuration](https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/). kubeadm reads all of this once, when it creates the cluster, so changes need a new cluster.
+
+Kubelets renew their client certificates themselves, and their serving certificates too with `certs.kubeletServing`. For the control plane, run `sudo roost-renew-certs` on each control plane before its certificates expire, and then fetch a new kubeconfig.
+
+A few things to know:
+
+- Control planes need 2 CPUs and about 2 GB of memory. Give them a data disk if you want to `rebuild` them, because the cluster itself is on it.
+- With several control planes the cluster survives the loss of one. A kubeconfig on the Mac points to a single control plane, so get one from another node if that one is down.
+- A single node works as a fleet with `count = 1`. It then runs pods itself.
 
 ## Tests
 
