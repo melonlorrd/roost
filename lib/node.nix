@@ -1,7 +1,7 @@
 # One node -> a folder with its cloud-init files, bin/run and node.json.
-# @ROOST_USER@, @ROOST_SSH_KEY@ and @ROOST_MAC@ are filled in by `roost up`: the store holds nothing
+# The @ROOST_...@ placeholders are filled in by `roost up`: the store holds nothing
 # user-specific, and one build can serve several VMs.
-{ lib, pkgs, node }:
+{ lib, pkgs, node, fleet }:
 let
   util = import ./util.nix { inherit lib; };
   image = (import ../images.nix { inherit pkgs; }).ubuntu;
@@ -9,10 +9,10 @@ let
     yq -P -o=yaml '.' ${pkgs.writeText "${name}.json" (builtins.toJSON value)} > $out
   '';
 
-  special = [ "ready" "artifacts" "notes" ];
-  fleet = { inherit (node) name; nodes = [ node ]; };
+  special = [ "ready" "fleetReady" "artifacts" "kubeconfig" "notes" ];
   outputs = map (b: b.config { inherit node fleet; settings = node.settings.${b.name}; }) node.blueprints;
-  ready = lib.concatMap (o: lib.toList (o.ready or [ ])) outputs;
+  checks = key: lib.concatMap (o: lib.toList (o.${key} or [ ])) outputs;
+  kubeconfigs = lib.filter (k: k != null) (map (o: o.kubeconfig or null) outputs);
   notes = lib.concatStringsSep "\n" (lib.filter (s: s != "") (map (o: o.notes or "") outputs));
   artifacts = lib.foldl'
     (acc: o:
@@ -23,6 +23,7 @@ let
     outputs;
 
   hasData = node.data.size > 0;
+  hasPrivate = node.privateIp != null;
 
   # blkid exits with 2 only when it finds no signature at all, so a disk that holds anything is never
   # formatted. A resize needs a check first, unless the filesystem is already mounted.
@@ -38,7 +39,7 @@ let
 
   base = {
     hostname = node.name;
-    manage_etc_hosts = "localhost";
+    manage_etc_hosts = false;
     users = [{
       name = "@ROOST_USER@";
       uid = 1000;
@@ -52,10 +53,22 @@ let
     # the first one copies its journal there.
     bootcmd = [ "cloud-init-per instance roost-console systemd-run --no-block --collect sh -c 'exec journalctl -b -f >/dev/hvc0'" ]
       ++ lib.optional hasData [ "sh" "-c" dataScript ];
-    write_files = [{
-      path = "/etc/default/grub.d/90-roost.cfg";
-      content = ''GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0"'' + "\n";
-    }];
+    write_files = [
+      {
+        path = "/etc/default/grub.d/90-roost.cfg";
+        content = ''GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0"'' + "\n";
+      }
+      {
+        path = "/etc/hosts";
+        content = ''
+          127.0.0.1 localhost
+          ::1 localhost ip6-localhost ip6-loopback
+        '' + (
+          if hasPrivate then lib.concatMapStrings (n: "${n.privateIp} ${n.name}\n") fleet.nodes
+          else "127.0.1.1 ${node.name}\n"
+        );
+      }
+    ];
     runcmd = [ "update-grub" ];
     mounts =
       map (m: [ m.tag m.target "virtiofs" "defaults,nofail" "0" "0" ]) node.mounts
@@ -67,7 +80,7 @@ let
   userData = lib.filterAttrs (_: v: v != [ ])
     (lib.foldl' util.mergeCloudConfig base (map (o: removeAttrs o special) outputs ++ [ node.cloudInit ]));
 
-  networkConfig = {
+  networkConfig = lib.recursiveUpdate {
     version = 2;
     ethernets.nat = { match.macaddress = "@ROOST_MAC@"; inherit (node) mtu; } // (
       if node.ip == null then { dhcp4 = true; dhcp-identifier = "mac"; }
@@ -77,7 +90,14 @@ let
         nameservers.addresses = [ "192.168.77.1" ];
       }
     );
-  };
+  } (lib.optionalAttrs hasPrivate {
+    # A fixed interface name, so blueprints can refer to it.
+    ethernets.private = {
+      match.macaddress = "@ROOST_PRIVATE_MAC@";
+      set-name = "private";
+      addresses = [ "${node.privateIp}/16" ];
+    };
+  });
 
   # A changed config gets a new id, so cloud-init applies it on the next `up`.
   metaData = {
@@ -92,6 +112,9 @@ let
     ++ [
       ''"virtio-blk,path=$D/seed.iso,format=raw"''
       ''"virtio-net,type=unixgram,fd=4,mac=$MAC"''
+    ]
+    ++ lib.optional hasPrivate ''"virtio-net,type=unixgram,path=$SWITCH,mac=$PRIVATE_MAC"''
+    ++ [
       "virtio-rng"
       ''"virtio-serial,logFilePath=$D/console.log"''
     ]
@@ -99,8 +122,8 @@ let
     ++ lib.mapAttrsToList (k: path: ''"virtio-fs,sharedDir=${path},mountTag=roost-${k}"'') artifacts;
 
   runScript = pkgs.writeShellScript "run-${node.name}" ''
-    # Usage: run <state folder> <mac> <source folder of each mount, in order>
-    D="$1"; MAC="$2"; shift 2
+    # Usage: run <state folder> <mac> <private mac> <switch socket> <source folder of each mount, in order>
+    D="$1"; MAC="$2"; PRIVATE_MAC="$3"; SWITCH="$4"; shift 4
     exec ${pkgs.vmnet-helper}/bin/vmnet-run \
       --start-address 192.168.77.1 --end-address 192.168.77.99 --subnet-mask 255.255.255.0 --enable-isolation \
       -- ${pkgs.krunkit}/bin/krunkit --cpus ${toString node.cpus} --memory ${toString node.memory} \
@@ -108,7 +131,10 @@ let
   '';
 
   nodeJson = {
-    inherit image ready notes;
+    inherit image notes;
+    ready = checks "ready";
+    fleetReady = checks "fleetReady";
+    kubeconfig = if kubeconfigs == [ ] then null else lib.last kubeconfigs;
     diskGiB = node.disk;
     dataGiB = node.data.size;
     mounts = map (m: m.source) node.mounts;

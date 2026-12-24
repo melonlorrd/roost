@@ -5,15 +5,20 @@
 
   outputs = { self, nixpkgs }:
     let
+      inherit (nixpkgs) lib;
       pkgs = nixpkgs.legacyPackages.aarch64-darwin;
 
       # python3Minimal: the full python3 pulls in ~1.4 GiB of Apple SDK + LLVM
+      python = lib.getExe pkgs.python3Minimal;
+      tools = [ pkgs.qemu-utils pkgs.xorriso ];
+
       roost = pkgs.writeShellScriptBin "roost" ''
-        export ROOST_SELF=${self} PATH=${pkgs.lib.makeBinPath [ pkgs.qemu-utils pkgs.xorriso ]}:$PATH
-        exec ${pkgs.python3Minimal}/bin/python3 -I ${./scripts/roost.py} "$@"
+        export ROOST_SELF=${self} PATH=${lib.makeBinPath tools}:$PATH
+        exec ${python} -I ${./scripts}/roost.py "$@"
       '';
 
       mkProject = import ./lib { inherit nixpkgs roost; };
+      mkTest = import ./lib/test.nix { inherit lib pkgs roost mkProject python tools; };
     in
-    mkProject ./examples // { lib = { inherit mkProject; }; };
+    mkProject ./examples // { lib = { inherit mkProject mkTest; }; };
 }

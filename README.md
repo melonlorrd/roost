@@ -1,21 +1,20 @@
 # roost
 
-Declarative Linux VMs on Apple Silicon Macs. You describe a VM in Nix; [krunkit](https://github.com/libkrun/krunkit) runs it. No root, no daemon, nothing installed globally.
-
-Needs macOS 26 or later and Nix. Guests run Ubuntu 26.04. Fleets, built-in blueprints and tests are not there yet: see the build order in [AGENTS.md](AGENTS.md).
+roost runs Linux VMs and small clusters on Apple Silicon Macs. You describe them in Nix, and [krunkit](https://github.com/libkrun/krunkit) runs them as Ubuntu 26.04 guests. It needs macOS 26 or later and Nix, but no root and no daemon, and it installs nothing globally.
 
 ## Quick start
 
+Put this in a `flake.nix`:
+
 ```nix
-# flake.nix
 {
   inputs.roost.url = "github:melonlorrd/roost";
 
   outputs = { roost, ... }: roost.lib.mkProject {
     vms.dev = {
       cpus = 4;
-      memory = 4096;                # MiB
-      data.size = 20;               # GiB, mounted at /data
+      memory = 4096;
+      data.size = 20;
       mounts = [{ tag = "project"; source = "."; target = "/mnt/project"; }];
       cloudInit.packages = [ "build-essential" ];
     };
@@ -23,43 +22,68 @@ Needs macOS 26 or later and Nix. Guests run Ubuntu 26.04. Fleets, built-in bluep
 }
 ```
 
+Then:
+
 ```sh
 nix develop
 roost dev up          # returns when the VM is ready
 roost dev ssh
-roost dev ssh -- uname -a
 roost dev stop
 roost dev rebuild     # fresh OS, same /data
 roost dev destroy     # keeps the data disk; --data deletes it too
 ```
 
-`roost help` lists every command, and `roost dev show` prints exactly what will run.
+`roost help` lists every command, and `roost dev show` prints exactly what will run. After changing a VM's config, `stop` and `up` apply it, and `rebuild` gives a clean result.
 
-Without a flake, put just the project (`{ vms.dev = { ... }; }`) in `roost.nix`. In a flake that already has outputs, merge the two:
+Without a flake, put just the project (`{ vms.dev = { ... }; }`) in a file called `roost.nix`. If your flake already has outputs, merge the two with `nixpkgs.lib.recursiveUpdate (roost.lib.mkProject { ... }) { ... }`.
+
+## Fleets
+
+A fleet is a group of VMs with a private network between them. This one is a Kubernetes cluster:
 
 ```nix
-nixpkgs.lib.recursiveUpdate (roost.lib.mkProject { ... }) { packages.aarch64-darwin.mine = ...; }
+fleets.k3s = {
+  blueprints = [ "k3s" ];
+  roles.server.count = 1;
+  roles.agent = { count = 2; memory = 1024; };
+};
 ```
 
-## VM options
+```sh
+roost @k3s up
+roost k3s-server-1 kubeconfig > kubeconfig
+KUBECONFIG=$PWD/kubeconfig kubectl get nodes
+```
 
-| Option | Default | |
-|---|---|---|
-| `cpus` | `2` | |
-| `memory` | `2048` | MiB, at most 61440 |
-| `disk` | `20` | OS disk in GiB. Can grow, not shrink |
-| `data.size`, `data.mount` | `0`, `"/data"` | Data disk in GiB, kept by `rebuild` |
-| `mounts` | `[ ]` | Mac folders to share: `tag`, `source`, `target` |
-| `ip` | `null` | DHCP, or a static 192.168.77.100 to .254 |
-| `cloudInit` | `{ }` | Extra [cloud-config](https://cloudinit.readthedocs.io/en/latest/reference/examples.html), merged last |
-| `blueprints` | `[ ]` | Blueprints to apply |
-| `mtu` | `1280` | |
+VMs are named after the fleet and role, such as `k3s-agent-2`, or `etcd-1` in a fleet that only sets `count`. Commands for the whole fleet start with `@`. A role can override any option of its fleet.
 
-A changed config is applied by `stop` and `up`; `rebuild` gives a clean result.
+Each VM has two network interfaces. The first gives it internet access and lets the Mac reach it, but macOS keeps VMs apart there. The second connects the VMs of a fleet to each other, and they can use each other's names on it.
+
+```mermaid
+flowchart LR
+  internet((Internet)) <--> mac[Mac]
+  mac <-->|"NAT, 192.168.77.0/24"| server[k3s-server-1]
+  mac <--> agent1[k3s-agent-1]
+  mac <--> agent2[k3s-agent-2]
+  server <-->|"private, 10.100.0.0/16"| switch{{switch}}
+  agent1 <--> switch
+  agent2 <--> switch
+```
 
 ## Blueprints
 
-A blueprint is a reusable piece of setup with typed settings and a `ready` check that `up` waits for. [examples/hello.nix](examples/hello.nix) is a complete one, used like this:
+A blueprint is a reusable piece of setup that `up` waits for. It works on a VM, a fleet or a single role.
+
+| Blueprint | What you get | Main settings |
+|---|---|---|
+| `k3s` | Kubernetes. The role `agent` makes agents, any other role makes servers | `version`, `token`, `extraConfig` |
+| `etcd` | A cluster of all nodes | `version`, `extraConfig` |
+| `valkey` | One primary, the rest replicas | `maxmemory`, `extraConfig` |
+| `opensearch` | A cluster without the security plugin; give nodes 2 GB or more | `nodeRoles`, `heap`, `extraConfig` |
+
+Settings go next to the other options, as in `valkey.maxmemory = "256mb"`. If you set another `version`, set its `hash` too. These clusters are meant for development and tests: they have no passwords, or well-known ones.
+
+You can write your own. [examples/hello.nix](examples/hello.nix) is a complete one, and a project adds it like this:
 
 ```nix
 {
@@ -68,6 +92,66 @@ A blueprint is a reusable piece of setup with typed settings and a `ready` check
 }
 ```
 
-## Where things live
+## Tests
 
-Disks, logs and the SSH key are in `~/.local/share/roost` (or `$ROOST_HOME`). Your Mac user name becomes the guest user. VM names are shared by all projects on the Mac, and roost refuses to touch another project's VM.
+`mkTest` gives your own project an end-to-end test on real VMs. It boots them, runs a Python script against them and deletes them again, also when the test fails or you press Ctrl-C.
+
+```nix
+packages.aarch64-darwin.e2e = roost.lib.mkTest {
+  name = "myapp-e2e";
+  project.fleets.k3s = {
+    blueprints = [ "k3s" ];
+    roles.server.count = 1;
+    roles.agent.count = 1;
+  };
+  hostPackages = [ pkgs.kubectl ];
+  testScript = ''
+    start_all()
+    env = {"KUBECONFIG": k3s_server_1.kubeconfig()}
+    host.succeed("kubectl apply -f deploy/", env=env)
+    host.wait_until_succeeds("kubectl rollout status deploy/myapp --timeout=5s", env=env)
+    k3s_agent_1.succeed("systemctl is-active k3s-agent")
+  '';
+};
+```
+
+`nix run .#e2e` exits with 0 or 1. An existing test suite plugs in with `host.succeed("go test ./e2e/...", env=env)`. `project` takes the same options as `mkProject`, but static addresses are ignored, and relative mounts start in the folder where you run the test. Several tests can run at the same time, as long as the Mac has enough memory.
+
+The script can use `host`, which is the Mac, and one object per VM, such as `k3s_server_1` for `k3s-server-1`. `nodes["k3s-server-1"]` is the same object.
+
+| Call | On | What it does |
+|---|---|---|
+| `succeed(cmd)` | both | Runs a command that must succeed, and returns its output |
+| `fail(cmd)` | both | Runs a command that must fail |
+| `execute(cmd)` | both | Returns the exit code and output |
+| `wait_until_succeeds(cmd)` | both | Tries again every second |
+| `start()`, `stop()` | VM | Boots until ready, or shuts down |
+| `wait_for_unit(unit)`, `wait_for_open_port(port)` | VM | |
+| `copy_to(source, target)`, `copy_from(source, target)` | VM | Copies a file or folder; `target` is the path of the copy itself |
+| `forward(port)` | VM | Returns a port on `127.0.0.1` that leads to the VM's port |
+| `kubeconfig()` | VM | Returns the path of a kubeconfig for the Mac |
+| `start_all()` | | Boots all VMs at once and waits until fleets are complete |
+| `with subtest(name):` | | Names a part of the test in the output |
+
+Commands run in bash with `set -euo pipefail`, as root in a VM. Everything that runs a command or waits takes a `timeout` in seconds, 900 by default, and the first four calls also take `env`. Tunnels close when a VM stops, so call `forward` or `kubeconfig` again after a restart.
+
+If a test fails, roost keeps the logs of its VMs and prints where they are. `nix run .#e2e -- --keep` leaves the VMs running and prints how to reach them. `roost runs` lists what earlier runs left behind, and `roost runs clean` deletes it.
+
+## Options
+
+| Option | Default | Notes |
+|---|---|---|
+| `cpus` | `2` | |
+| `memory` | `2048` | MiB, from 768 to 61440 |
+| `disk` | `20` | OS disk in GiB. It can grow but not shrink |
+| `data.size`, `data.mount` | `0`, `"/data"` | A data disk in GiB, kept by `rebuild` |
+| `mounts` | `[ ]` | Mac folders to share, each with a `tag`, `source` and `target` |
+| `cloudInit` | `{ }` | Extra [cloud-config](https://cloudinit.readthedocs.io/en/latest/reference/examples.html), merged last |
+| `blueprints` | `[ ]` | |
+| `mtu` | `1280` | For the NAT interface |
+| `ip` | `null` | VMs only. DHCP, or a static address from 192.168.77.100 to .254 |
+| `count`, `roles` | | Fleets only |
+
+## Files
+
+Disks, logs and the SSH key are in `~/.local/share/roost`, or in `$ROOST_HOME` if you set it. Your Mac user name is also the user in the guest. All projects on a Mac share one set of VM names, and roost refuses to touch a VM that belongs to another project.

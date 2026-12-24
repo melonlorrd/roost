@@ -1,233 +1,178 @@
 # AGENTS.md
 
-## What roost is
+roost runs declarative Linux VMs and small clusters on Apple Silicon Macs. Nix describes them and [krunkit](https://github.com/libkrun/krunkit) (libkrun on Hypervisor.framework) runs them. [README.md](README.md) covers how to use it; this file is for people and agents who work on it.
 
-roost runs declarative Linux VMs and small clusters on Apple Silicon Macs. Nix describes them and [krunkit](https://github.com/libkrun/krunkit) (libkrun on Hypervisor.framework) runs them.
-
-Two use cases, both first-class:
-
-1. **Everyday Linux VMs.** `nix develop`, `roost dev up`, `roost dev ssh`: a normal, long-lived VM.
-2. **Linux end-to-end tests for other projects.** A project with a `flake.nix` adds roost as an input, declares the VMs it needs, and gets a command that boots them, runs a test and cleans up. Example: boot k3s, get a kubeconfig that works with `kubectl` on the Mac, run commands against it.
-
-The tests in use case 2 belong to *consuming* projects. roost provides the library and the driver.
+There are two use cases, and both matter equally. The first is an everyday Linux VM that lives for a long time. The second is Linux end-to-end tests for other projects: a project adds roost to its flake, declares the VMs it needs, and gets a command that boots them, runs a test and cleans up. Those tests belong to the projects that use roost. roost itself provides the library and the driver.
 
 ## Fixed decisions
 
 Ask before changing any of these.
 
-- Host: `aarch64-darwin`, macOS 26 or later. Guests: the aarch64 Ubuntu 26.04 LTS cloud image, and nothing else. There is no `os` option.
-- krunkit is the only hypervisor. No backend abstraction.
-- Networking uses `vmnet-helper` (no root on macOS 26+). Not gvproxy.
-- No root, no daemon, nothing installed globally.
-- CLI `roost`, project file `roost.nix`, variables `ROOST_*`, state in `~/.local/share/roost`.
-- Tests are a Python `testScript`, in the style of NixOS VM tests, exposed as `lib.mkTest`.
-- Nix does pinning, evaluation and rendering. Python does processes, disks and waiting, using only the standard library and running on `python3Minimal`.
+- The host is `aarch64-darwin` on macOS 26 or later. The only guest is the aarch64 Ubuntu 26.04 LTS cloud image, so there is no `os` option.
+- krunkit is the only hypervisor, without a backend abstraction.
+- Networking uses `vmnet-helper`, which needs no root on macOS 26, and not gvproxy.
+- No root, no daemon, and nothing installed globally.
+- The CLI is `roost`, the project file `roost.nix`, variables start with `ROOST_`, and state is in `~/.local/share/roost`.
+- Tests are a Python `testScript` in the style of NixOS VM tests, exposed as `lib.mkTest`.
+- Nix does pinning, evaluation and rendering. Python does processes, disks and waiting, with only the standard library, on `python3Minimal`.
 
-## Reference code
+roost started from [vfkit-nix](https://github.com/melonlorrd/vfkit-nix), the same idea on vfkit. Never touch `~/.local/share/vfkit-nix` or a running vfkit process, because they hold real VMs and data.
 
-<https://github.com/melonlorrd/vfkit-nix> is an earlier project with the same idea on vfkit. Borrow from it, don't modify it, and don't add compatibility with it.
+## How it works
 
-- Mostly reusable: `lib/options.nix`, `lib/topology.nix`, `lib/util.nix`, `blueprints/`, `images.nix`, `scripts/vf-switch.py`.
-- Reusable structure, different VM layer: `lib/node.nix`, `scripts/vf.py`.
-- Rename everything on the way in: `/opt/vf` → `/opt/roost`, `/usr/local/lib/vf` → `/usr/local/lib/roost`, label `vfdata` → `roostdata`, `vfInfo` → `roostInfo`. No `vf` names remain.
+Nix turns a project into one folder of plain files per VM. `roost up` fills in what only the Mac knows, prepares the disks and starts the VM.
 
-Never touch `~/.local/share/vfkit-nix` or a running vfkit process: they hold real VMs and data.
+```mermaid
+flowchart LR
+  project["flake.nix or roost.nix"] --> options["options.nix<br/>schema"]
+  options --> topology["topology.nix<br/>names, addresses, settings"]
+  topology --> node["node.nix<br/>base + blueprints + cloudInit"]
+  node --> store["store folder<br/>cloud-init, bin/run, node.json"]
+  store --> up["roost.py<br/>disks, seed ISO, switch"]
+  up --> vm["vmnet-run<br/>krunkit + vmnet-helper"]
+```
 
-## User-facing design
+| Path | Contents |
+|---|---|
+| `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, later templates |
+| `images.nix` | the pinned Ubuntu image |
+| `lib/` | the steps above, `default.nix` (`mkProject`), `test.nix` (`mkTest`) and `util.nix` (merging cloud-config) |
+| `blueprints/` | built-in blueprints, one file each, found by file name |
+| `scripts/roost.py` | the CLI and VM lifecycle |
+| `scripts/roost_test.py` | the test driver, which imports `roost.py` |
+| `scripts/roost-switch.py` | the Ethernet switch behind private networks |
+| `examples/` | this repo's own project |
 
-### Project
+`roost.py` passes its state folder and project around in one `ctx` value instead of module globals, so that the test driver can import it and never has to duplicate it. A comment in `roost.py` lists what `ctx` holds.
+
+`mkProject` returns `devShells`, `packages.roost` and `legacyPackages.{nodes,roostInfo}`. `up` returns only when SSH, cloud-init and every blueprint check have succeeded.
+
+## Rules
+
+### Networking
+
+The NAT subnet is `192.168.77.0/24`, given to vmnet-helper explicitly; vfkit uses `192.168.64.0/24`. DHCP hands out `.2` to `.99` and static addresses start at `.100`. Pass `--enable-isolation`, so VMs only reach each other over the private network. The NAT interface has an MTU of 1280, because macOS NAT can silently drop larger packets.
+
+Guests send their MAC as the DHCP client ID (netplan `dhcp-identifier: mac`). Never look up a lease by hostname, since two test runs have the same hostnames. A lease can also be stale, so check the guest's MAC before trusting an address.
+
+A fleet's private network is a switch process on the Mac. It starts with the first VM and stops with the last. krunkit doesn't reconnect to a new switch, so never replace one while VMs are attached. Each role has its own address block, `10.100.<role>.11` and up, so scaling one role never renumbers another. In the guest the interface is called `private`.
+
+Always use `/usr/bin/ssh`, because macOS Local Network privacy can block Nix-built programs from reaching VMs. A kubeconfig sets `tls-server-name` to the VM's name. Never put a NAT address in a certificate, because DHCP can change it.
+
+macOS limits socket paths to 104 bytes. Keep them short and fail with a clear message.
+
+### Disks and state
+
+Base images are converted to raw once, on the same APFS volume as the VM disks, and cloned with `cp -c`. `/nix` is a separate volume, so clones from it don't work. A data disk is formatted only if it is completely blank, and never otherwise.
+
+VM names are unique per Mac. Each VM's folder records its project, and other projects refuse to touch it.
+
+VMs must never outlive a `stop`, `kill` or `destroy`. `vmnet-run` can't clean up if it is itself killed with SIGKILL, so signal the whole process group.
+
+### Nix
+
+Nothing specific to a user goes in the Nix store. The user name, SSH key and MACs are placeholders that `roost up` fills in, which also lets one build serve many test runs. Pin every download by hash and use dated image URLs. Mistakes in a project must fail before boot, with a message that names the VM and the option.
+
+### Blueprints
+
+A blueprint is one Nix file:
 
 ```nix
-{
-  inputs.roost.url = "github:melonlorrd/roost";
-
-  outputs = { roost, ... }: roost.lib.mkProject {
-    vms.dev = {
-      memory = 4096;
-      data.size = 20;
-      mounts = [{ tag = "project"; source = "."; target = "/mnt/project"; }];
-    };
-    fleets.k3s = {
-      blueprints = [ "k3s" ];
-      roles.server.count = 1;
-      roles.agent.count = 2;
-    };
-  };
+{ lib, pkgs }: {
+  settings = { greeting = lib.mkOption { ... }; };
+  config = { node, fleet, settings }: { ... };
 }
 ```
 
-`mkProject` returns `devShells`, `packages.roost` and `legacyPackages.{nodes,roostInfo}`. It must also fit inside an existing flake that has its own outputs, merged with `lib.recursiveUpdate`. `roost.nix` is the version without a flake.
+`config` returns cloud-config, plus any of these keys:
 
-### CLI
+| Key | Meaning |
+|---|---|
+| `ready` | commands that must succeed as root before the VM counts as ready. They can't depend on other VMs |
+| `fleetReady` | the same, but run once every VM of the fleet is ready, for example to check that all nodes joined |
+| `artifacts` | folders shared read-only at `/opt/roost/<name>` |
+| `kubeconfig` | path of a kubeconfig in the guest |
+| `notes` | text printed after `up` |
 
-```
-roost list
-roost <node> up | ssh [-- cmd] | stop | kill | status | ip | console | show
-roost <node> destroy [--data] | rebuild [--data] | kubeconfig
-roost @<fleet> up | stop | kill | destroy | rebuild | status | ssh -- <cmd>
-roost net [list | stop <network>]
-roost runs [list | clean]          leftovers from test runs
-```
+A project adds its own under `blueprints.<name>`, which also replaces a built-in one of that name. A role's blueprints are added to its fleet's. Use `node.addr` to refer to another node: it is the private address in a fleet and the static address, or null, for a single VM.
 
-`up` returns only when SSH, cloud-init and every blueprint `ready` check have succeeded. `rebuild` gives a fresh OS disk and keeps the data disk unless `--data` is passed.
+### Tests
 
-### Tests in a consuming flake
+[README.md](README.md#tests) describes `mkTest`. It evaluates the project like `mkProject`, with static addresses removed because two runs at once can't share one, and passes the built VMs to the driver.
 
-```nix
-packages.aarch64-darwin.e2e = roost.lib.mkTest {
-  name = "myapp-e2e";
-  project.fleets.k3s = {
-    blueprints = [ "k3s" ];
-    roles.server.count = 1;
-    roles.agent.count = 1;
-  };
-  hostPackages = [ pkgs.kubectl ];     # tools for the Mac side
-  testScript = ''
-    start_all()
-    env = {"KUBECONFIG": k3s_server_1.kubeconfig()}
-    host.succeed("kubectl apply -f deploy/", env=env)
-    host.wait_until_succeeds("kubectl rollout status deploy/myapp --timeout=5s", env=env)
-    k3s_agent_1.succeed("systemctl is-active k3s-agent")
-  '';
-};
+```mermaid
+flowchart LR
+  claim["new run folder<br/>and MACs"] --> script["testScript"]
+  script -->|passed| clean["power off,<br/>delete everything"]
+  script -->|failed| logs["save logs"] --> cleanlogs["power off,<br/>delete all but logs"]
+  script -->|"Ctrl-C, SIGTERM, SIGHUP"| clean
+  script -->|"--keep, passed or failed"| keep["leave the VMs up"]
 ```
 
-- `nix run .#e2e` exits 0 or 1. An existing suite plugs in with `host.succeed("go test ./e2e/...", env=env)`.
-- Nodes (`-` becomes `_`): `start`, `stop`, `succeed`, `fail`, `execute`, `wait_until_succeeds`, `wait_for_unit`, `wait_for_open_port`, `copy_to`, `copy_from`, `forward(port)`, `kubeconfig()`.
-- `host`: `succeed`, `fail`, `execute`, `wait_until_succeeds`, run in the directory `nix run` was called from.
-- Globals: `start_all()`, `nodes`, `subtest(name)`.
-- `--keep` leaves the VMs up and prints how to inspect them.
-- On failure, save each node's console log and `journalctl -p warning`, and print the path.
+Each run has its own state folder, `~/.local/share/roost/r/<id>/`, and its own switches, and shares only the base images and the SSH key. Its MACs come from numbered slots that later runs reuse, because the DHCP range has 98 addresses and leases last an hour. `run.json` records a run's slots until it is cleaned up.
 
-Out of scope for now: running these inside `nix flake check`. The Nix build user would need vmnet and internet access, which is unproven.
+The driver locks its run folder for as long as it lives. A folder that isn't locked is a leftover, for example of a driver that was killed or of `--keep`, and `roost runs clean` deletes it.
+
+`forward()` and `kubeconfig()` tunnel through `ssh -L` to `127.0.0.1`, because Local Network privacy may block the project's own programs. A tunnel ends when its input closes, so it can't outlive the driver.
+
+Cleanup first waits for VMs that are still booting in other threads, and no new ones start after that. During cleanup, signals go to a handler that does nothing. Don't use `SIG_IGN` there: child processes inherit it, and a switch that started at that moment would then ignore its own SIGTERM.
+
+Running these tests inside `nix flake check` is out of scope: the build user would need vmnet and internet access, which is unproven.
 
 ## krunkit facts
 
-Read from the source of krunkit 1.3.2, libkrun 1.19.4 and the docs of vmnet-helper 0.12.0. nixpkgs packages krunkit and vmnet-helper. Recheck these when versions change.
+These come from the source of krunkit 1.3.2 and libkrun 1.19.4, the docs of vmnet-helper 0.12.0, and testing on macOS 27.3.1. Check them again when versions change.
 
-- **NAT:** krunkit has none built in. Run it under `vmnet-run -- krunkit ...`, which passes the network as file descriptor 4: `--device virtio-net,type=unixgram,fd=4,mac=...`.
-- **Private network:** use `type=unixgram,path=<switch socket>,mac=...`. Don't use `unixSocketPath=`: it turns offloading on, which a simple frame switch can't handle.
-- **cloud-init:** there is no `--cloud-init` flag. Attach a seed ISO with volume name `cidata`, made with nixpkgs `xorriso -as mkisofs -V cidata -J -r`. Don't use `hdiutil makehybrid`: on macOS 27.3 it failed with "Operation not permitted" and still left an empty or 2-byte file.
-- **Disks:** there is no `deviceId`. Guest names follow command-line order, so always pass root (`/dev/vda`), then data (`/dev/vdb`), then the seed ISO last. Always give `format=raw`.
-- **Stopping:** the REST API treats `Stop` and `HardStop` the same. Stop gracefully with `systemctl poweroff` over SSH.
-- **EFI:** firmware is built in. `--bootloader` is accepted but its options are ignored.
-- **Limits:** at most 61440 MiB of memory. `--nested` needs an M3 or newer.
-- **GPU:** virtio-gpu with Venus is always on. The guest needs a DRM-enabled kernel and a Mesa with Venus. Ubuntu 26.04's stock kernel package includes `virtio-gpu` and its `mesa-vulkan-drivers` includes the Venus driver (`virtio_icd.json`). The GPU shows up as `/dev/dri/renderD128`, but Venus fails: the guest uses 4 KiB pages, macOS maps memory in 16 KiB units, and libkrun rejects the unaligned mapping (`vkCreateInstance` returns `ERROR_OUT_OF_HOST_MEMORY`).
-- **Console:** Ubuntu's image doesn't log to krunkit's serial device. Add `console=hvc0` to the kernel command line through grub; it takes effect from the second boot, so the first one copies its journal to `/dev/hvc0`.
-- **Discard:** when a guest discards the end of a disk, libkrun cuts the image file short. Restore the size before every boot.
-- **Socket files:** each `path=` network leaves `$TMPDIR/krun-net-<pid>-<n>.sock` behind. Remove it when the VM stops.
+- krunkit has no NAT of its own. `vmnet-run -- krunkit ...` passes the network as file descriptor 4: `--device virtio-net,type=unixgram,fd=4,mac=...`.
+- For the private network use `type=unixgram,path=<socket>`. `unixSocketPath=` turns on offloading, which a simple switch can't handle.
+- There is no `--cloud-init` flag. Attach an ISO with the volume name `cidata`, made with `xorriso`. macOS's own `hdiutil makehybrid` failed with "Operation not permitted" and left a broken file behind.
+- Disks have no ID, and guest names follow the order on the command line: root is `/dev/vda`, data `/dev/vdb`, and the seed ISO comes last. Always give `format=raw`.
+- When a guest discards the end of a disk, libkrun cuts the file short. Restore its size before every boot.
+- libkrun leaves `$TMPDIR/krun-net-<pid>-<n>.sock` behind for each `path=` network.
+- The REST API treats `Stop` and `HardStop` the same, so shut down with `systemctl poweroff` over SSH.
+- Ubuntu doesn't log to krunkit's console by default. `console=hvc0` works from the second boot, so the first boot copies its journal to `/dev/hvc0`.
+- Memory is limited to 61440 MiB. Ubuntu doesn't boot with 512 MiB. `--nested` needs an M3 or newer.
+- The virtio GPU is always on and Ubuntu has drivers for it, but Vulkan (Venus) fails: the guest has 4 KiB pages, macOS maps memory in 16 KiB units, and libkrun rejects the mapping.
 
-## Design rules
+## Planned: kubeadm
 
-- **Subnet:** give vmnet-helper an explicit subnet, `192.168.77.0/24` (vfkit uses `192.168.64.0/24`). DHCP is `.1`–`.99`, with `.1` the gateway; static IPs start at `.100`.
-- **Isolation:** pass `--enable-isolation`. Nodes talk to each other only over the private switch.
-- **MTU:** default 1280 on the NAT interface. Larger packets can be dropped silently by macOS NAT.
-- **SSH:** always `/usr/bin/ssh`. macOS Local Network privacy can block Nix-built binaries from VM IPs.
-- **Test traffic:** for the same reason, `forward()` and the test `kubeconfig()` tunnel through `ssh -L` to a free `127.0.0.1` port. The CLI's `roost <node> kubeconfig` uses the node's IP.
-- **Kubeconfig TLS:** set `tls-server-name` to the node name, which the API server certificate covers. Never bake a NAT IP into a certificate: DHCP can change it.
-- **Test isolation:** each run has its own state folder, `~/.local/share/roost/r/<id>/`, and its own private switch. It shares only base images and the SSH key. MACs come from a small pool that runs lock and reuse, so repeated runs don't use up the DHCP range (98 addresses, and leases last an hour).
-- **DHCP identity:** guests must send their MAC as the DHCP client ID (netplan `dhcp-identifier: mac`). Never look a lease up by hostname: two runs of one test have the same hostnames.
-- **MACs are placeholders** in the Nix output, filled in at runtime, so one build serves many runs.
-- **Tests use DHCP only.** `mkTest` ignores static IPs, so blueprints must handle `ip == null`.
-- **Cleanup** must happen on success, failure, Ctrl-C and SIGTERM, with no krunkit, vmnet-helper or switch process left behind. `vmnet-run` can't clean up if it is itself SIGKILLed, so a hard kill must signal its whole process group.
-- **Socket paths** on macOS are limited to 104 bytes. Keep them short and fail with a clear message.
-- **Base images** are converted to raw once, on the same APFS volume as the VM disks, then cloned with `cp -c`. `/nix` is a separate volume, so clones from it don't work.
-- **VM names** are unique per Mac, not per project: each VM's folder records its project, and other projects refuse to touch it.
-- **Data disk:** format only if blank. Never reformat a disk that has a filesystem.
-- **Nothing user-specific in the Nix store.** Username and SSH key are placeholders filled in at runtime.
-- **Pin every download by hash.** Use dated image URLs, not `latest` or `release`.
-- **Fail before boot.** Typos and wrong types name the node and the option.
+This blueprint is a test cluster whose parts can be swapped. Settings can differ per role, so one cluster can mix runtimes and GPU nodes.
 
-## Blueprints
+| Setting | Values |
+|---|---|
+| `runtime` | `containerd` (default) or `crio`. CRI-O must match the Kubernetes minor version, so default to a version that both support |
+| `runtimeClasses` | extra OCI runtimes, installed on the node and registered as a `RuntimeClass`: first `gvisor`, later `crun` and `kata`, which needs `--nested` |
+| `cni` | `flannel` (default), `calico`, `cilium` or `none` |
+| `certs` | lifetimes of certificates and the CA, key algorithm, and rotation of kubelet serving certificates. Lifetimes can be short, so a test can watch expiry and renewal |
+| `gpu` | `none` (default), `fake` (simulated devices that can't compute) or `virtio` (the real virtio GPU, Vulkan only), with a device count |
 
-A blueprint is one Nix file: `{ lib, pkgs }: { settings = { <name> = lib.mkOption { ... }; }; config = { node, fleet, settings }: { ... }; }`. See `examples/hello.nix`. `config` returns cloud-config, plus optional:
-
-- `ready`: command(s) run as root in the guest until they succeed. Must pass for this node alone
-- `fleetReady`: the same, but run only after every node of the fleet is up, for checks such as "all nodes joined"
-- `artifacts`: directories shared read-only at `/opt/roost/<name>`
-- `kubeconfig`: guest path of a kubeconfig; enables `kubeconfig` in the CLI and tests
-- `notes`: text printed after `up`
-
-Extending:
-
-- A project adds its own with `blueprints.<name> = import ./x.nix`; the same name replaces a built-in.
-- `blueprints` works on a fleet and on a role. A role's list is added to the fleet's.
-- `settings` are Nix module options, so types, enums and null are checked before boot.
-- `node.addr` is the address other nodes should use: the private IP, else the static IP. Blueprints don't work it out themselves.
-- Two blueprints on one node that define the same artifact name are an error.
-
-### kubeadm
-
-A test cluster whose parts can be swapped. Settings can differ per role, so one cluster can mix runtimes and GPU nodes.
-
-- `runtime`: `containerd` (default) or `crio`. CRI-O must match the Kubernetes minor version, so the default Kubernetes version is one that both support.
-- `runtimeClasses`: extra OCI runtimes, each installed on the node and registered as a `RuntimeClass`. Start with `gvisor`; `crun` and `kata` can follow (Kata needs `--nested`).
-- `cni`: `flannel` (default), `calico`, `cilium` or `none`.
-- `certs`: certificate and CA lifetimes, key algorithm, and kubelet serving certificate rotation. Lifetimes can be short, so a test can watch expiry and renewal.
-- `gpu`: `none` (default), `fake` (simulated devices, no compute) or `virtio` (the real virtio GPU, Vulkan only), with a device count.
-- `clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration`, `kubeProxyConfiguration`: merged last into the generated kubeadm config, so every upstream option stays reachable.
-
-Each runtime, runtime class and CNI is its own small file, and a project can add its own. Adding one must not require editing the core of the blueprint.
-
-## Layout
-
-```
-flake.nix               roost package, lib.mkProject, lib.mkTest, templates
-images.nix              pinned Ubuntu cloud image
-lib/default.nix         mkProject
-lib/test.nix            mkTest
-lib/options.nix         schema
-lib/topology.nix        vms/fleets -> nodes
-lib/node.nix            node -> cloud-init files, bin/run, node.json
-lib/util.nix            cloud-config merge, IP math, MACs
-blueprints/             built-in blueprints
-scripts/roost.py        CLI and VM lifecycle
-scripts/roost_test.py   test driver; imports roost.py, never duplicates it
-scripts/roost-switch.py user-mode Ethernet switch
-examples/ templates/ docs/
-```
-
-`roost.py` keeps its state folder and project info in a context object, not module globals, so the test driver can use it.
+`clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration` and `kubeProxyConfiguration` are merged last into the generated config, so every upstream option stays reachable. Each runtime, runtime class and CNI is its own small file, and adding one, also from a project, must not require editing the core of the blueprint.
 
 ## Build order
 
 Finish and verify each phase before starting the next.
 
-**0. Spike, before any project code. Done on 2026-12-24, macOS 27.3.1.** With hand-written commands, prove the items below. If Ubuntu doesn't boot or vmnet doesn't work, stop and report.
-- [x] Ubuntu 26.04 server cloudimg boots (libkrun uses virtio-mmio)
-- [x] cloud-init reads the seed ISO
-- [x] Nix's `vmnet-run` works without root; the DHCP lease appears in `/var/db/dhcpd_leases`; SSH works
-- [x] virtiofs works read-write, and read-only from `/nix/store`
-- [x] two VMs share the NAT subnet from separate `vmnet-run` processes, and talk through the switch
-- [x] with `dhcp-identifier: mac`, the lease is keyed by MAC
-- [ ] Ubuntu loads `virtio-gpu` (it does) and `vulkaninfo --summary` shows Venus (it doesn't, see krunkit facts; this doesn't block phase 1)
-- [x] SIGTERM to `vmnet-run` ends krunkit too, and guest poweroff ends the helper
-
-**1. Single VMs. Done on 2026-12-24.** Schema, node rendering, blueprints on a VM (`settings`, `ready`, `artifacts`, `notes`), and the CLI lifecycle.
-
-**2. Fleets.** Private network, then the k3s blueprint with `kubeconfig`, then etcd, Valkey, OpenSearch.
-
-**3. `mkTest`.** Driver, run isolation, tunnels, cleanup.
-
-**4. kubeadm.** containerd and flannel with one control plane first, then certificate rotation, gVisor, CRI-O and the other CNIs, then several control planes. Each option ships with an `mkTest` test.
-
-**5. GPU.** Simulated GPUs in kubeadm first, then the virtio GPU: a VM is ready when `vulkaninfo --summary` shows Venus. Stock Ubuntu fails on page size, so this first needs a decision: a 16 KiB-page guest kernel or a patched Mesa. Don't add a third-party package repository without asking.
-
-**6. Docs.** README, testing guide, blueprint guide, internals, and templates `vm`, `k3s` and `test`.
+1. Single VMs: done.
+2. Fleets, the private network, and the k3s, etcd, Valkey and OpenSearch blueprints: done.
+3. `mkTest`, with the driver, isolation between runs, tunnels and cleanup: done.
+4. kubeadm: containerd and flannel with one control plane, then certificate rotation, gVisor, CRI-O and the other CNIs, then several control planes. Each option comes with an `mkTest` test.
+5. GPU: simulated GPUs in kubeadm, then the virtio GPU, ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
+6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test.
 
 ## Verifying work
 
-- `nix flake check --no-build`. Nix can't read a git repository that uses the SHA-256 object format; there, use `path:$PWD`. New files must be `git add`ed first, or the flake can't see them.
-- Lifecycle: `up`, `ssh`, `stop`, `up`, `rebuild` (a file in `/data` survives), `destroy --data`.
-- `mkTest` from a *separate* flake: a pass exits 0; a failed assertion exits 1 and saves logs; Ctrl-C leaves nothing running; two runs at once both pass; `--keep` works.
-- After each check, look for leftover processes: `pgrep -fl 'krunkit|vmnet-|roost-switch'`. Only kill ones you started.
-- Run independent checks in parallel, but add up guest memory first.
-- Report what you actually ran. If something was skipped or failed, say so.
+New files must be added with `git add` before the flake can see them. Start with `nix flake check --no-build`, then test on real VMs, with `ROOST_HOME` set to a temporary folder:
+
+- For a VM: `up`, `ssh`, `stop`, `up`, `rebuild` (a file in `/data` survives) and `destroy --data`.
+- For a fleet: `up`, the service itself from the Mac, a restart of the whole fleet, and `rebuild` of a single node.
+- For `mkTest`, from a separate flake: a pass exits with 0, a failed assertion exits with 1 and saves logs, Ctrl-C leaves nothing running at any moment, also in the first second while VMs are booting, two runs at once both pass, and `--keep` works.
+
+Afterwards look for leftovers with `pgrep -fl 'krunkit|vmnet-|roost-switch'`, and only kill processes that you started. Independent checks can run in parallel, but add up the guests' memory first. Report what you actually ran, and say so if something failed or was skipped.
 
 ## Working style
 
-- Prefer the smallest thing that works. No options or abstractions without a current use.
-- Comments explain why, not what.
-- Update the docs in the same change as the behaviour.
-- Ask before deleting VM state or data disks you didn't create.
-- Commit or push only when asked.
+Prefer the smallest thing that works. Add options and abstractions, such as classes in Python, only when something needs them now. Write code that a reviewer can read without help, and comment only on reasons that the code can't show.
+
+Write docs in short, plain paragraphs, with lists and tables where they help. Avoid bold text, and draw diagrams with mermaid. Update the docs in the same change as the behaviour.
+
+Ask before deleting VM state or data disks that you didn't create. Commit or push only when asked, with a one-line message and no co-author line.

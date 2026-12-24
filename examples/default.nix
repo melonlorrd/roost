@@ -12,4 +12,32 @@
     blueprints = [ "hello" ];
     hello.greeting = "hello from roost";
   };
+
+  fleets.k3s = {
+    blueprints = [ "k3s" ];
+    roles.server.count = 1;
+    roles.agent = { count = 2; memory = 1024; };
+  };
+
+  fleets.etcd = {
+    blueprints = [ "etcd" ];
+    count = 3;
+    cpus = 1;
+    memory = 1024;
+    data.size = 5;
+  };
+
+  fleets.valkey = {
+    blueprints = [ "valkey" ];
+    count = 3;
+    cpus = 1;
+    memory = 1024;
+    valkey.maxmemory = "256mb";
+  };
+
+  fleets.search = {
+    blueprints = [ "opensearch" ];
+    count = 3;
+    data.size = 10;
+  };
 }
