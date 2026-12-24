@@ -77,6 +77,21 @@ let
             assert "ok" in kubectl(f"exec {pod} -- sh -c 'curl -sfk https://kubernetes.default/livez'")
   '';
 
+  gpuPod = name: resource: pkgs.writeText "${name}.json" (builtins.toJSON {
+    apiVersion = "v1";
+    kind = "Pod";
+    metadata = { inherit name; };
+    spec = {
+      terminationGracePeriodSeconds = 1;
+      containers = [{
+        inherit name;
+        image = "registry.k8s.io/e2e-test-images/agnhost:2.53";
+        args = [ "pause" ];
+        resources.limits.${resource} = 1;
+      }];
+    };
+  });
+
   denyAll = pkgs.writeText "deny-all.json" (builtins.toJSON {
     apiVersion = "networking.k8s.io/v1";
     kind = "NetworkPolicy";
@@ -147,6 +162,39 @@ lib.mapAttrs' (name: t: lib.nameValuePair "kubeadm-${name}" (test name t)) {
       with subtest("pods reach each other, services and DNS"):
           check_network()
     '' + checkRuntimeClasses "k8s-control-1";
+  };
+
+  # Two workers with GPUs of different names, next to a control plane without any.
+  gpu = {
+    fleet = {
+      roles.control = { };
+      roles.fake = { memory = 1024; kubeadm.gpu = { type = "fake"; count = 2; }; };
+      roles.nvidia = { memory = 1024; kubeadm.runtime = "crio"; kubeadm.gpu = { type = "fake"; resource = "nvidia.com/gpu"; }; };
+    };
+    script = ''
+      with subtest("each pod gets its own GPU"):
+          kubectl("apply -f ${gpuPod "one" "roost/gpu"} -f ${gpuPod "two" "roost/gpu"} -f ${gpuPod "nvidia" "nvidia.com/gpu"}")
+          eventually("wait --for=condition=Ready pod/one pod/two pod/nvidia --timeout=5s")
+          devices = [kubectl(f"exec {pod} -- sh -c 'ls /dev/fake-gpu*'").strip() for pod in ["one", "two", "nvidia"]]
+          assert sorted(devices[:2]) == ["/dev/fake-gpu0", "/dev/fake-gpu1"], devices
+          assert devices[2] == "/dev/fake-gpu0", devices
+          kubectl("exec one -- sh -c 'echo test > /dev/fake-gpu*'")
+      with subtest("a pod waits until a GPU is free"):
+          kubectl("apply -f ${gpuPod "three" "roost/gpu"}")
+          eventually("get pod three -o jsonpath='{.status.conditions[*].message}' | grep 'Insufficient roost/gpu'")
+          kubectl("delete pod one")
+          eventually("wait --for=condition=Ready pod/three --timeout=5s")
+      with subtest("GPUs come back after a kubelet restart and a reboot"):
+          k8s_fake_1.succeed("systemctl restart kubelet")
+          k8s_fake_1.wait_for_unit("fake-gpu")
+          eventually("get node k8s-fake-1 -o jsonpath='{.status.allocatable.roost/gpu}' | grep -x 2")
+          k8s_fake_1.stop()
+          k8s_fake_1.start()
+          kubectl("delete pod --all")
+          eventually("get node k8s-fake-1 -o jsonpath='{.status.allocatable.roost/gpu}' | grep -x 2")
+          kubectl("apply -f ${gpuPod "again" "roost/gpu"}")
+          eventually("wait --for=condition=Ready pod/again --timeout=5s")
+    '';
   };
 
   # Everything that a project can pass through or add itself, on a single node.

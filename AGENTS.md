@@ -99,13 +99,14 @@ A project adds its own under `blueprints.<name>`, which also replaces a built-in
 
 ### kubeadm
 
-[README.md](README.md#kubeadm) describes the settings. The core, `blueprints/kubeadm/default.nix`, must not know any runtime, runtime class or CNI by name. Each is a file in the folder `runtime`, `runtimeClass` or `cni`, and a project adds its own with `kubeadm.components.<folder>.<name>`. Such a file is a function that gets `lib`, `pkgs`, `node`, `kubernetesVersion`, `download` and what the project sets in `componentArgs.<name>`. It returns cloud-config, `artifacts`, and these keys:
+[README.md](README.md#kubeadm) describes the settings. The core, `blueprints/kubeadm/default.nix`, must not know any runtime, runtime class, CNI or GPU type by name. Each is a file in the folder `runtime`, `runtimeClass`, `cni` or `gpu`, and a project adds its own with `kubeadm.components.<folder>.<name>`. Such a file is a function that gets `lib`, `pkgs`, `node`, `kubernetesVersion`, `download` and what the project sets in `componentArgs.<name>`. It returns cloud-config, `artifacts`, and these keys:
 
 | Kind | Keys |
 |---|---|
 | `runtime` | `service`; `socket`; `scope`, the prefix of its systemd scopes; `importImage`, a command that takes a tar file. It gets `classConfig`, which belongs in its configuration. It needs an artifact of its own name that contains the folder `cni` with the standard CNI plugins |
 | `runtimeClass` | one key for each runtime it supports, such as `containerd`, with the text to add to that runtime's configuration |
 | `cni` | `manifest`, a file to apply, or null. It gets `podSubnet` |
+| `gpu` | none. It gets `count` and `resource`, and must offer that many devices of that name. The cluster is ready once it does |
 
 `download` puts several files under one hash. Container images belong there too, in `images/node` or `images/control`, so that nodes pull nothing while they set up. Programs in an artifact's `bin` are linked into the guest's `PATH`.
 
@@ -123,6 +124,7 @@ flowchart LR
 - Containers get 10 seconds to stop at shutdown. The API server would otherwise take longer than `roost stop` waits.
 - CRI-O can't import images, so its bundle includes Ubuntu's `skopeo`.
 - gVisor on CRI-O runs `runsc` through a small wrapper. Its containerd shim, which gVisor's guide suggests, doesn't work with CRI-O 1.37.5: gVisor 20261214.0 and 20261221.0 speak a newer version of the protocol, and 20261123.0 rejects CRI-O's UTS namespaces.
+- Simulated GPUs come from [generic-device-plugin](https://github.com/squat/generic-device-plugin). It can offer any device file, so it should also suit the virtio GPU. It is a systemd service and not a DaemonSet, because the count can differ per role, and it restarts with the kubelet, which forgets its plugins.
 - The default Kubernetes version has to be one that CRI-O has released too.
 
 Kata Containers could be the next runtime class. It needs `--nested`.
@@ -173,7 +175,7 @@ Finish and verify each phase before starting the next.
 2. Fleets, the private network, and the k3s, etcd, Valkey and OpenSearch blueprints: done.
 3. `mkTest`, with the driver, isolation between runs, tunnels and cleanup: done.
 4. kubeadm, with both runtimes, gVisor and crun, all CNIs, certificate rotation and several control planes: done.
-5. GPU: a kubeadm setting `gpu`, per role, with a device count: `none` (default), `fake` (simulated devices that can't compute), then `virtio` (the real virtio GPU, Vulkan only), ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
+5. GPU: simulated GPUs in kubeadm: done. Then the GPU type `virtio` (the real virtio GPU, Vulkan only), ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
 6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test.
 
 ## Verifying work

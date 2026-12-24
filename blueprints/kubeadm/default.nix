@@ -2,7 +2,7 @@
 # there are none, and every other node is a worker. Give control planes a data disk if you want to
 # rebuild them: one that comes back empty can't rejoin.
 #
-# Each runtime, runtime class and CNI is a file in the folder of that name, and a project can add its own
+# Each runtime, runtime class, CNI and GPU type is a file in the folder of that name, and a project can add its own
 # with `components`. AGENTS.md describes what such a file returns.
 { lib, pkgs }:
 let
@@ -12,7 +12,7 @@ let
   util = import ../../lib/util.nix { inherit lib; };
   download = import ./download.nix { inherit pkgs; };
 
-  builtinComponents = lib.genAttrs [ "runtime" "runtimeClass" "cni" ] (kind:
+  builtinComponents = lib.genAttrs [ "runtime" "runtimeClass" "cni" "gpu" ] (kind:
     lib.mapAttrs' (file: _: lib.nameValuePair (lib.removeSuffix ".nix" file) (import ./${kind}/${file}))
       (builtins.readDir ./${kind}));
   componentType = opt (types.attrsOf types.raw) { };
@@ -33,6 +33,7 @@ in
       runtime = componentType "Runtimes this project defines, by name.";
       runtimeClass = componentType "Runtime classes this project defines, by name.";
       cni = componentType "Pod networks this project defines, by name.";
+      gpu = componentType "GPU types this project defines, by name.";
     };
     componentArgs = opt (types.attrsOf (types.attrsOf types.anything)) { } "Arguments for components, such as `containerd = { version = ...; hash = ...; }`.";
 
@@ -41,6 +42,12 @@ in
     joinConfiguration = anything "Merged into kubeadm's JoinConfiguration.";
     kubeletConfiguration = anything "Merged into the KubeletConfiguration.";
     kubeProxyConfiguration = anything "Merged into the KubeProxyConfiguration.";
+
+    gpu = {
+      type = opt types.str "none" "Kind of GPU: `none` or `fake`.";
+      count = opt types.ints.positive 1 "GPUs per node.";
+      resource = opt (types.strMatching "[a-z0-9.-]+/[A-Za-z0-9._-]+") "roost/gpu" "Name that pods request them by, such as \"nvidia.com/gpu\".";
+    };
 
     certs = {
       validity = opt (types.nullOr types.str) null "Lifetime of certificates, such as \"1h\". null = one year.";
@@ -74,7 +81,8 @@ in
           classes);
       };
       cni = component "cni" cluster.cni { inherit (clusterConfiguration.networking) podSubnet; };
-      parts = [ runtime cni ] ++ builtins.attrValues classes;
+      gpu = component "gpu" settings.gpu.type { inherit (settings.gpu) count resource; };
+      parts = [ runtime cni gpu ] ++ builtins.attrValues classes;
       componentKeys = [ "artifacts" "service" "scope" "socket" "importImage" "manifest" ] ++ builtins.attrNames (available "runtime");
       cloudConfig = lib.foldl' util.mergeCloudConfig { } (map (p: removeAttrs p componentKeys) parts);
       artifacts = lib.foldl' (acc: p: acc // p.artifacts or { }) { inherit kubernetes; } parts;
@@ -206,6 +214,15 @@ in
         systemctl start kubelet
       '';
 
+      kubectl = "kubectl --kubeconfig /etc/kubernetes/admin.conf";
+      countNodes = pattern: ''test "$(${kubectl} get nodes --no-headers | grep -cw '${pattern}')" -eq ${toString (builtins.length members)}'';
+      gpusReady = n:
+        let
+          inherit (n.settings.kubeadm.gpu) count resource;
+          path = "{.status.allocatable.${lib.replaceStrings [ "." ] [ "\\." ] resource}}";
+        in
+        ''test "$(${kubectl} get node ${n.name} -o jsonpath='${path}')" = ${toString count}'';
+
       unit = { path, description, after, service }: {
         path = "/etc/systemd/system/${path}";
         content = ''
@@ -330,18 +347,17 @@ in
       kubeconfig = if isControl node then "/etc/kubernetes/admin.conf" else null;
       ready = lib.optionals isFirst [
         "systemctl is-active roost-kubeadm"
-        "kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz"
+        "${kubectl} get --raw /readyz"
       ];
       fleetReady = [ "systemctl is-active roost-kubeadm" "curl -sf http://127.0.0.1:10248/healthz" ]
         ++ lib.optional (isControl node) "curl -skf https://127.0.0.1:6443/livez"
         ++ lib.optional cluster.certs.kubeletServing "test -e /var/lib/kubelet/pki/kubelet-server-current.pem"
         ++ lib.optionals isFirst (
-        let count = pattern: ''test "$(kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes --no-headers | grep -cw '${pattern}')" -eq ${toString (builtins.length members)}''; in
-        if cni.manifest == null then [ (count "Ready\\|NotReady") ]
-        else [
-          (count "Ready")
-          "kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system rollout status deployment/coredns --timeout=5s"
-        ]
+        map gpusReady (lib.filter (n: n.settings.kubeadm.gpu.type != "none") members)
+        ++ (if cni.manifest == null then [ (countNodes "Ready\\|NotReady") ] else [
+          (countNodes "Ready")
+          "${kubectl} -n kube-system rollout status deployment/coredns --timeout=5s"
+        ])
       );
 
       notes = lib.optionalString isFirst ''

@@ -115,14 +115,15 @@ fleets.k8s = {
 | `runtime` | `containerd` (default) or `crio` |
 | `runtimeClasses` | `gvisor`, `crun`. Each is registered as a `RuntimeClass`, and its pods go to the nodes that have it |
 | `cni` | `flannel` (default), `calico`, `cilium`, or `none`, which leaves nodes `NotReady` until you install one |
+| `gpu.type` | `none` (default) or `fake`, for [simulated GPUs](#simulated-gpus) |
 | `certs.validity`, `certs.caValidity` | Lifetimes, such as `"1h"` |
 | `certs.algorithm` | Such as `"ECDSA-P256"` |
 | `certs.kubeletServing` | `true` lets the cluster's CA sign the kubelets' serving certificates |
 | `version`, `hash` | Kubernetes release |
 | `componentArgs` | Versions and arguments of the parts, such as `containerd = { version = "..."; hash = "..."; }` or `cilium.values = { ... }` for Helm |
-| `components` | Your own [runtimes, runtime classes and CNIs](AGENTS.md#kubeadm) |
+| `components` | Your own [runtimes, runtime classes, CNIs and GPU types](AGENTS.md#kubeadm) |
 
-`runtime`, `runtimeClasses`, `version` and `kubeletConfiguration` can differ between roles. The other settings belong to the whole cluster, so set them on the fleet. For anything else, `clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration` and `kubeProxyConfiguration` are merged into [kubeadm's own configuration](https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/). kubeadm reads all of this once, when it creates the cluster, so changes need a new cluster.
+`runtime`, `runtimeClasses`, `gpu`, `version` and `kubeletConfiguration` can differ between roles. The other settings belong to the whole cluster, so set them on the fleet. For anything else, `clusterConfiguration`, `initConfiguration`, `joinConfiguration`, `kubeletConfiguration` and `kubeProxyConfiguration` are merged into [kubeadm's own configuration](https://kubernetes.io/docs/reference/config-api/kubeadm-config.v1beta4/). kubeadm reads all of this once, when it creates the cluster, so changes need a new cluster.
 
 Kubelets renew their client certificates themselves, and their serving certificates too with `certs.kubeletServing`. For the control plane, run `sudo roost-renew-certs` on each control plane before its certificates expire, and then fetch a new kubeconfig.
 
@@ -131,6 +132,16 @@ A few things to know:
 - Control planes need 2 CPUs and about 2 GB of memory. Give them a data disk if you want to `rebuild` them, because the cluster itself is on it.
 - With several control planes the cluster survives the loss of one. A kubeconfig on the Mac points to a single control plane, so get one from another node if that one is down.
 - A single node works as a fleet with `count = 1`. It then runs pods itself.
+
+### Simulated GPUs
+
+Nodes can offer GPUs that don't exist, to test how pods are scheduled on them:
+
+```nix
+roles.gpu = { count = 2; kubeadm.gpu = { type = "fake"; count = 4; resource = "nvidia.com/gpu"; }; };
+```
+
+Each of these nodes has four GPUs, and a pod asks for one with `resources.limits."nvidia.com/gpu" = 1`. The default name is `roost/gpu`. A pod that finds no free GPU waits, as it would on real hardware. In the pod, each GPU is a file such as `/dev/fake-gpu0` that behaves like `/dev/null`. Nothing can compute on it, and there are no drivers or tools such as `nvidia-smi`.
 
 ## Tests
 

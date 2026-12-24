@@ -22,7 +22,7 @@
   fleets.kubeadm = {
     blueprints = [ "kubeadm" ];
     roles.control.data.size = 5;
-    roles.worker = { count = 2; memory = 1024; kubeadm.runtimeClasses = [ "gvisor" ]; };
+    roles.worker = { count = 2; memory = 1024; kubeadm = { runtimeClasses = [ "gvisor" ]; gpu.type = "fake"; }; };
   };
 
   fleets.etcd = {
