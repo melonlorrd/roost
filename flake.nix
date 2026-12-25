@@ -22,6 +22,12 @@
     in
     lib.recursiveUpdate (mkProject ./examples) {
       lib = { inherit mkProject mkTest; };
+      templates = {
+        default = self.templates.vm;
+        vm = { path = ./templates/vm; description = "A Linux VM for everyday use"; };
+        k3s = { path = ./templates/k3s; description = "A Kubernetes cluster with one server and two agents"; };
+        test = { path = ./templates/test; description = "An end-to-end test on a Kubernetes cluster"; };
+      };
       legacyPackages.aarch64-darwin.tests =
         import ./tests/vm.nix { inherit mkTest; } // import ./tests/kubeadm.nix { inherit lib pkgs mkTest; };
     };

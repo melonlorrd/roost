@@ -34,7 +34,7 @@ flowchart LR
 
 | Path | Contents |
 |---|---|
-| `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, later templates |
+| `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, the templates |
 | `images.nix` | the pinned Ubuntu image |
 | `krunkit.nix` | krunkit with a newer libkrun than nixpkgs gives it |
 | `lib/` | the steps above, `default.nix` (`mkProject`), `test.nix` (`mkTest`) and `util.nix` (merging cloud-config) |
@@ -43,6 +43,8 @@ flowchart LR
 | `scripts/roost_test.py` | the test driver, which imports `roost.py` |
 | `scripts/roost-switch.py` | the Ethernet switch behind private networks |
 | `examples/` | this repo's own project |
+| `templates/` | what `nix flake init -t` copies into a new project |
+| `docs/` | the guides to testing and blueprints |
 | `tests/` | tests of the blueprints, built with `mkTest` |
 
 `roost.py` passes its state folder and project around in one `ctx` value instead of module globals, so that the test driver can import it and never has to duplicate it. A comment in `roost.py` lists what `ctx` holds.
@@ -87,26 +89,9 @@ Don't add a third-party package repository to the guest without asking.
 
 ### Blueprints
 
-A blueprint is one Nix file:
+[docs/blueprints.md](docs/blueprints.md) describes what a blueprint is, its keys and how to write one.
 
-```nix
-{ lib, pkgs }: {
-  settings = { greeting = lib.mkOption { ... }; };
-  config = { node, fleet, settings }: { ... };
-}
-```
-
-`config` returns cloud-config, plus any of these keys:
-
-| Key | Meaning |
-|---|---|
-| `ready` | commands that must succeed as root before the VM counts as ready. They can't depend on other VMs |
-| `fleetReady` | the same, but run once every VM of the fleet is ready, for example to check that all nodes joined |
-| `artifacts` | folders shared read-only at `/opt/roost/<name>` |
-| `kubeconfig` | path of a kubeconfig in the guest |
-| `notes` | text printed after `up` |
-
-A project adds its own under `blueprints.<name>`, which also replaces a built-in one of that name. A role's blueprints are added to its fleet's. Use `node.addr` to refer to another node: it is the private address in a fleet and the static address, or null, for a single VM.
+A role's blueprints are added to its fleet's. Use `node.addr` to refer to another node: it is the private address in a fleet and the static address, or null, for a single VM.
 
 ### kubeadm
 
@@ -142,7 +127,7 @@ Kata Containers could be the next runtime class. It needs `--nested`.
 
 ### Tests
 
-[README.md](README.md#tests) describes `mkTest`. It evaluates the project like `mkProject`, with static addresses removed because two runs at once can't share one, and passes the built VMs to the driver.
+[docs/testing.md](docs/testing.md) describes `mkTest`. It evaluates the project like `mkProject`, with static addresses removed because two runs at once can't share one, and passes the built VMs to the driver.
 
 ```mermaid
 flowchart LR
@@ -189,7 +174,7 @@ Finish and verify each phase before starting the next.
 3. `mkTest`, with the driver, isolation between runs, tunnels and cleanup: done.
 4. kubeadm, with both runtimes, gVisor and crun, all CNIs, certificate rotation and several control planes: done.
 5. GPU: simulated GPUs in kubeadm: done. The Mac's GPU through Vulkan, as the blueprint `gpu` and the GPU type `virtio`: done.
-6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test.
+6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test: done.
 
 ## Verifying work
 
@@ -199,6 +184,7 @@ New files must be added with `git add` before the flake can see them. Start with
 - For a fleet: `up`, the service itself from the Mac, a restart of the whole fleet, and `rebuild` of a single node.
 - For `mkTest`, from a separate flake: a pass exits with 0, a failed assertion exits with 1 and saves logs, Ctrl-C leaves nothing running at any moment, also in the first second while VMs are booting, two runs at once both pass, and `--keep` works.
 - For kubeadm: `nix run .#tests.kubeadm-<name>`, with the names in `tests/kubeadm.nix`. A new option comes with a test.
+- For a template: `nix flake init -t <this folder>#<name>` in an empty folder, with the `roost` input pointing here, and then what the template is for.
 - For the GPU and the clock: `nix run .#tests.gpu` and `nix run .#tests.clock`.
 
 Afterwards look for leftovers with `pgrep -fl 'krunkit|vmnet-|roost-switch'`, and only kill processes that you started. Independent checks can run in parallel, but add up the guests' memory first. Report what you actually ran, and say so if something failed or was skipped.

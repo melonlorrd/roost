@@ -4,7 +4,21 @@ roost runs Linux VMs and small clusters on Apple Silicon Macs. You describe them
 
 ## Quick start
 
-Put this in a `flake.nix`:
+Start from a template:
+
+```sh
+nix flake init -t github:melonlorrd/roost
+```
+
+This is the template `vm`. For the others, add the name, as in `github:melonlorrd/roost#k3s`:
+
+| Template | What you get |
+|---|---|
+| `vm` | A Linux VM for everyday use |
+| `k3s` | A Kubernetes cluster with one server and two agents |
+| `test` | An end-to-end test on a Kubernetes cluster |
+
+The `flake.nix` of `vm` looks like this:
 
 ```nix
 {
@@ -85,7 +99,7 @@ A blueprint is a reusable piece of setup that `up` waits for. It works on a VM, 
 
 Settings go next to the other options, as in `valkey.maxmemory = "256mb"`. If you set another `version`, set its `hash` too. These clusters are meant for development and tests: they have no passwords, or well-known ones.
 
-You can write your own. [examples/hello.nix](examples/hello.nix) is a complete one, and a project adds it like this:
+You can write your own, as the [blueprint guide](docs/blueprints.md) explains. [examples/hello.nix](examples/hello.nix) is a complete one, and a project adds it like this:
 
 ```nix
 {
@@ -187,25 +201,9 @@ packages.aarch64-darwin.e2e = roost.lib.mkTest {
 
 `nix run .#e2e` exits with 0 or 1. An existing test suite plugs in with `host.succeed("go test ./e2e/...", env=env)`. `project` takes the same options as `mkProject`, but static addresses are ignored, and relative mounts start in the folder where you run the test. Several tests can run at the same time, as long as the Mac has enough memory.
 
-The script can use `host`, which is the Mac, and one object per VM, such as `k3s_server_1` for `k3s-server-1`. `nodes["k3s-server-1"]` is the same object.
+The script can use `host`, which is the Mac, and one object per VM, such as `k3s_server_1` for `k3s-server-1`. If a test fails, roost keeps the logs of its VMs and prints where they are. `nix run .#e2e -- --keep` leaves the VMs running and prints how to reach them.
 
-| Call | On | What it does |
-|---|---|---|
-| `succeed(cmd)` | both | Runs a command that must succeed, and returns its output |
-| `fail(cmd)` | both | Runs a command that must fail |
-| `execute(cmd)` | both | Returns the exit code and output |
-| `wait_until_succeeds(cmd)` | both | Tries again every second |
-| `start()`, `stop()` | VM | Boots until ready, or shuts down |
-| `wait_for_unit(unit)`, `wait_for_open_port(port)` | VM | |
-| `copy_to(source, target)`, `copy_from(source, target)` | VM | Copies a file or folder; `target` is the path of the copy itself |
-| `forward(port)` | VM | Returns a port on `127.0.0.1` that leads to the VM's port |
-| `kubeconfig()` | VM | Returns the path of a kubeconfig for the Mac |
-| `start_all()` | | Boots all VMs at once and waits until fleets are complete |
-| `with subtest(name):` | | Names a part of the test in the output |
-
-Commands run in bash with `set -euo pipefail`, as root in a VM. Everything that runs a command or waits takes a `timeout` in seconds, 900 by default, and the first four calls also take `env`. Tunnels close when a VM stops, so call `forward` or `kubeconfig` again after a restart.
-
-If a test fails, roost keeps the logs of its VMs and prints where they are. `nix run .#e2e -- --keep` leaves the VMs running and prints how to reach them. `roost runs` lists what earlier runs left behind, and `roost runs clean` deletes it.
+The [testing guide](docs/testing.md) describes everything that a script can do, with recipes for your own programs, container images and failures.
 
 ## Options
 
