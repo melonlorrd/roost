@@ -44,8 +44,8 @@ in
     kubeProxyConfiguration = anything "Merged into the KubeProxyConfiguration.";
 
     gpu = {
-      type = opt types.str "none" "Kind of GPU: `none` or `fake`.";
-      count = opt types.ints.positive 1 "GPUs per node.";
+      type = opt types.str "none" "Kind of GPU: `none`, `fake` or `virtio`.";
+      count = opt types.ints.positive 1 "GPUs per node. For `virtio`, how many pods can share the Mac's GPU.";
       resource = opt (types.strMatching "[a-z0-9.-]+/[A-Za-z0-9._-]+") "roost/gpu" "Name that pods request them by, such as \"nvidia.com/gpu\".";
     };
 
@@ -230,6 +230,7 @@ in
           Description=${description}
           Wants=network-online.target
           After=network-online.target ${after}
+          ConditionPathExists=!/run/roost-restart
           RequiresMountsFor=/opt/roost/kubernetes ${lib.optionalString (node.data.size > 0) node.data.mount}
 
           [Service]

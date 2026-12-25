@@ -131,8 +131,6 @@ class Node(Host):
     def start(self):
         """Boot, and return when the VM is ready."""
         with roost.lock(self.ctx.home, self.name):
-            if self.ctx.closing:
-                raise Fail("the test is ending")
             if not roost.running(self.ctx, self.name):
                 say(f"booting {self.name}...")
                 roost.boot(self.ctx, self.name, Path(self.ctx.nodes[self.name]["out"]))

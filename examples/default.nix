@@ -13,6 +13,8 @@
     hello.greeting = "hello from roost";
   };
 
+  vms.vulkan.blueprints = [ "gpu" ];
+
   fleets.k3s = {
     blueprints = [ "k3s" ];
     roles.server.count = 1;

@@ -5,6 +5,7 @@
 let
   util = import ./util.nix { inherit lib; };
   image = (import ../images.nix { inherit pkgs; }).ubuntu;
+  krunkit = import ../krunkit.nix { inherit pkgs; };
   toYAML = name: value: pkgs.runCommand name { nativeBuildInputs = [ pkgs.yq-go ]; } ''
     yq -P -o=yaml '.' ${pkgs.writeText "${name}.json" (builtins.toJSON value)} > $out
   '';
@@ -58,6 +59,35 @@ let
         path = "/etc/default/grub.d/90-roost.cfg";
         content = ''GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0"'' + "\n";
       }
+      # The VM's clock stands still while the Mac sleeps, but its hardware clock doesn't.
+      {
+        path = "/usr/local/sbin/roost-clock";
+        permissions = "0755";
+        content = ''
+          #!/bin/bash
+          while sleep 5; do
+            read -r rtc </sys/class/rtc/rtc0/since_epoch
+            (( rtc - EPOCHSECONDS < 5 )) || hwclock --hctosys
+          done
+        '';
+      }
+      {
+        path = "/etc/systemd/system/roost-clock.service";
+        content = ''
+          [Unit]
+          Description=Correct the clock after the Mac has slept
+
+          [Service]
+          ExecStart=/usr/local/sbin/roost-clock
+          Restart=always
+
+          [Install]
+          WantedBy=multi-user.target
+        '';
+      }
+      # Ubuntu sometimes sets the hardware clock from the system clock. If that happens before
+      # roost-clock runs, the time servers have to correct both.
+      { path = "/etc/chrony/conf.d/roost.conf"; content = "makestep 1 -1\n"; }
       {
         path = "/etc/hosts";
         content = ''
@@ -69,7 +99,7 @@ let
         );
       }
     ];
-    runcmd = [ "update-grub" ];
+    runcmd = [ "update-grub" "systemctl enable --now roost-clock" "systemctl restart chrony" ];
     mounts =
       map (m: [ m.tag m.target "virtiofs" "defaults,nofail" "0" "0" ]) node.mounts
       ++ lib.optional hasData [ "LABEL=roostdata" node.data.mount "ext4" "defaults,nofail,x-systemd.device-timeout=10s" "0" "2" ]
@@ -126,7 +156,7 @@ let
     D="$1"; MAC="$2"; PRIVATE_MAC="$3"; SWITCH="$4"; shift 4
     exec ${pkgs.vmnet-helper}/bin/vmnet-run \
       --start-address 192.168.77.1 --end-address 192.168.77.99 --subnet-mask 255.255.255.0 --enable-isolation \
-      -- ${pkgs.krunkit}/bin/krunkit --cpus ${toString node.cpus} --memory ${toString node.memory} \
+      -- ${krunkit}/bin/krunkit --cpus ${toString node.cpus} --memory ${toString node.memory} \
       ${lib.concatMapStringsSep " \\\n  " (d: "--device ${d}") devices}
   '';
 

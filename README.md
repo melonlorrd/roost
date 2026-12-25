@@ -81,6 +81,7 @@ A blueprint is a reusable piece of setup that `up` waits for. It works on a VM, 
 | `etcd` | A cluster of all nodes | `version`, `extraConfig` |
 | `valkey` | One primary, the rest replicas | `maxmemory`, `extraConfig` |
 | `opensearch` | A cluster without the security plugin; give nodes 2 GB or more | `nodeRoles`, `heap`, `extraConfig` |
+| `gpu` | [Vulkan on the Mac's GPU](#gpu) | |
 
 Settings go next to the other options, as in `valkey.maxmemory = "256mb"`. If you set another `version`, set its `hash` too. These clusters are meant for development and tests: they have no passwords, or well-known ones.
 
@@ -92,6 +93,14 @@ You can write your own. [examples/hello.nix](examples/hello.nix) is a complete o
   vms.web = { blueprints = [ "hello" ]; hello.greeting = "hi"; };
 }
 ```
+
+## GPU
+
+With `blueprints = [ "gpu" ]`, programs in the VM can use the Mac's GPU through Vulkan. There is no CUDA, OpenCL or Metal, and no display.
+
+The blueprint installs a newer Ubuntu kernel, because the normal one can't do this yet. The first `up` therefore takes longer and boots the VM twice.
+
+In a container, pass in the device `/dev/dri/renderD128`. The image needs its own Vulkan driver from Mesa. In an Ubuntu 26.04 image, that is `mesa-vulkan-drivers` from the normal package updates; the older 26.0.3 doesn't work.
 
 ## kubeadm
 
@@ -115,7 +124,7 @@ fleets.k8s = {
 | `runtime` | `containerd` (default) or `crio` |
 | `runtimeClasses` | `gvisor`, `crun`. Each is registered as a `RuntimeClass`, and its pods go to the nodes that have it |
 | `cni` | `flannel` (default), `calico`, `cilium`, or `none`, which leaves nodes `NotReady` until you install one |
-| `gpu.type` | `none` (default) or `fake`, for [simulated GPUs](#simulated-gpus) |
+| `gpu.type` | `none` (default), `fake` for [simulated GPUs](#simulated-gpus), or `virtio` for [the Mac's GPU](#the-macs-gpu) |
 | `certs.validity`, `certs.caValidity` | Lifetimes, such as `"1h"` |
 | `certs.algorithm` | Such as `"ECDSA-P256"` |
 | `certs.kubeletServing` | `true` lets the cluster's CA sign the kubelets' serving certificates |
@@ -142,6 +151,16 @@ roles.gpu = { count = 2; kubeadm.gpu = { type = "fake"; count = 4; resource = "n
 ```
 
 Each of these nodes has four GPUs, and a pod asks for one with `resources.limits."nvidia.com/gpu" = 1`. The default name is `roost/gpu`. A pod that finds no free GPU waits, as it would on real hardware. In the pod, each GPU is a file such as `/dev/fake-gpu0` that behaves like `/dev/null`. Nothing can compute on it, and there are no drivers or tools such as `nvidia-smi`.
+
+### The Mac's GPU
+
+The GPU type `virtio` gives pods the same GPU as the [`gpu` blueprint](#gpu), which you don't need to add:
+
+```nix
+roles.gpu.kubeadm.gpu = { type = "virtio"; count = 4; };
+```
+
+A Mac has only one GPU, so `count` is the number of pods that can use it at once. Nothing divides its power or memory between them. The pod's image needs its own Vulkan driver, as described above.
 
 ## Tests
 

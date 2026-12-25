@@ -22,6 +22,7 @@
     in
     lib.recursiveUpdate (mkProject ./examples) {
       lib = { inherit mkProject mkTest; };
-      legacyPackages.aarch64-darwin.tests = import ./tests/kubeadm.nix { inherit lib pkgs mkTest; };
+      legacyPackages.aarch64-darwin.tests =
+        import ./tests/vm.nix { inherit mkTest; } // import ./tests/kubeadm.nix { inherit lib pkgs mkTest; };
     };
 }

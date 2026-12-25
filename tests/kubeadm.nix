@@ -92,6 +92,23 @@ let
     };
   });
 
+  # Ready once Vulkan works in it.
+  vulkanPod = name: pkgs.writeText "${name}.json" (builtins.toJSON {
+    apiVersion = "v1";
+    kind = "Pod";
+    metadata = { inherit name; };
+    spec = {
+      terminationGracePeriodSeconds = 1;
+      containers = [{
+        inherit name;
+        image = "docker.io/library/ubuntu:26.04";
+        command = [ "sh" "-c" "apt-get update && apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools && exec sleep infinity" ];
+        readinessProbe = { exec.command = [ "sh" "-c" "vulkaninfo --summary | grep Venus" ]; timeoutSeconds = 10; };
+        resources.limits."roost/gpu" = 1;
+      }];
+    };
+  });
+
   denyAll = pkgs.writeText "deny-all.json" (builtins.toJSON {
     apiVersion = "networking.k8s.io/v1";
     kind = "NetworkPolicy";
@@ -186,13 +203,31 @@ lib.mapAttrs' (name: t: lib.nameValuePair "kubeadm-${name}" (test name t)) {
           eventually("wait --for=condition=Ready pod/three --timeout=5s")
       with subtest("GPUs come back after a kubelet restart and a reboot"):
           k8s_fake_1.succeed("systemctl restart kubelet")
-          k8s_fake_1.wait_for_unit("fake-gpu")
+          k8s_fake_1.wait_for_unit("device-plugin")
           eventually("get node k8s-fake-1 -o jsonpath='{.status.allocatable.roost/gpu}' | grep -x 2")
           k8s_fake_1.stop()
           k8s_fake_1.start()
           kubectl("delete pod --all")
           eventually("get node k8s-fake-1 -o jsonpath='{.status.allocatable.roost/gpu}' | grep -x 2")
           kubectl("apply -f ${gpuPod "again" "roost/gpu"}")
+          eventually("wait --for=condition=Ready pod/again --timeout=5s")
+    '';
+  };
+
+  # Two pods compute on the Mac's GPU at once, also as an ordinary user.
+  gpu-virtio = {
+    fleet = lib.recursiveUpdate oneWorker { roles.worker = { memory = 2048; kubeadm.gpu = { type = "virtio"; count = 2; }; }; };
+    script = ''
+      kubectl("apply -f ${vulkanPod "one"} -f ${vulkanPod "two"}")
+      eventually("wait --for=condition=Ready pod/one pod/two --timeout=5s")
+      for pod in ["one", "two"]:
+          assert "Virtio-GPU Venus" in kubectl(f"exec {pod} -- setpriv --reuid 1000 --clear-groups vulkaninfo --summary")
+      with subtest("the GPU comes back after a reboot"):
+          k8s_worker_1.stop()
+          k8s_worker_1.start()
+          kubectl("delete pod --all")
+          eventually("get node k8s-worker-1 -o jsonpath='{.status.allocatable.roost/gpu}' | grep -x 2")
+          kubectl("apply -f ${vulkanPod "again"}")
           eventually("wait --for=condition=Ready pod/again --timeout=5s")
     '';
   };

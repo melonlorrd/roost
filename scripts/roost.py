@@ -114,6 +114,7 @@ def parallel(names, fn):
 #   folder         where relative mount sources start, or None
 #   nodes, fleets  roostInfo from lib/default.nix
 #   mac_seeds      {VM name: what to derive its MACs from}, if not its name
+#   closing        true once a test run is cleaning up, so that nothing boots any more
 
 def state_folder():
     home = Path(os.environ.get("ROOST_HOME") or Path.home() / ".local/share/roost")
@@ -153,6 +154,7 @@ def load_context(home):
 
     ctx.home = ctx.shared = home
     ctx.mac_seeds = {}
+    ctx.closing = False
     ctx.folder = folder
     ctx.project = str(folder or flake)
     info = json.loads(nix(ctx, ["eval", "--json"], ["roostInfo"]))
@@ -471,6 +473,8 @@ def mount_source(ctx, name, source):
 
 def boot(ctx, name, out):
     """Start the VM from its folder in the Nix store. The caller holds the VM's lock."""
+    if ctx.closing:
+        raise Fail("the test is ending")
     folder = ctx.home / name
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "project").write_text(ctx.project + "\n")
@@ -535,8 +539,26 @@ def wait_ready(ctx, name):
         say(f"{name}: warning, cloud-init finished with recoverable errors:\n{out}")
     elif code:
         raise Fail(f"{name}: cloud-init failed (see /var/log/cloud-init-output.log in the VM)\n{out}")
+    if restart_if_asked(ctx, name):
+        return wait_ready(ctx, name)
     wait_checks(ctx, name, "ready")
     say(f"{name} is ready ({ip_address(ctx, name)})")
+
+
+def restart_if_asked(ctx, name):
+    """Restart the VM if its setup left /run/roost-restart, for example to use another kernel."""
+    def asked(_):
+        code, out = ssh_run(ctx, name, "test ! -e /run/roost-restart || echo yes")
+        return None if code else (out == "yes",)
+
+    with lock(ctx.home, name):
+        restart, = poll(ctx, name, BOOT_TIMEOUT, asked, "no SSH")
+        if restart:
+            # A guest can't restart itself, because krunkit exits instead.
+            shut_down(ctx, name)
+            say(f"booting {name} again to finish its setup...")
+            boot(ctx, name, (ctx.home / name / "result").resolve())
+        return restart
 
 
 def wait_checks(ctx, name, key):

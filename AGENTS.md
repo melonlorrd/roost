@@ -36,6 +36,7 @@ flowchart LR
 |---|---|
 | `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, later templates |
 | `images.nix` | the pinned Ubuntu image |
+| `krunkit.nix` | krunkit with a newer libkrun than nixpkgs gives it |
 | `lib/` | the steps above, `default.nix` (`mkProject`), `test.nix` (`mkTest`) and `util.nix` (merging cloud-config) |
 | `blueprints/` | built-in blueprints, one file or folder each, found by name |
 | `scripts/roost.py` | the CLI and VM lifecycle |
@@ -70,9 +71,19 @@ VM names are unique per Mac. Each VM's folder records its project, and other pro
 
 VMs must never outlive a `stop`, `kill` or `destroy`. `vmnet-run` can't clean up if it is itself killed with SIGKILL, so signal the whole process group.
 
+### Restarts
+
+A guest can't reboot itself, because krunkit exits instead. If setup needs a restart, for example for a new kernel, it creates `/run/roost-restart`. `up` then restarts the VM once cloud-init is done. The file is gone after that, since `/run` is empty at boot. A service that shouldn't start before the restart needs `ConditionPathExists=!/run/roost-restart`.
+
+### Clock
+
+A VM's clock stands still while the Mac sleeps, but its hardware clock doesn't. The service `roost-clock` compares the two every 5 seconds and moves the system clock forward if it is behind. Ubuntu also copies the system clock to the hardware clock every 11 minutes. If that happens just after the Mac wakes up, both are wrong, and `makestep 1 -1` lets chrony correct them from the internet.
+
 ### Nix
 
 Nothing specific to a user goes in the Nix store. The user name, SSH key and MACs are placeholders that `roost up` fills in, which also lets one build serve many test runs. Pin every download by hash and use dated image URLs. Mistakes in a project must fail before boot, with a message that names the VM and the option.
+
+Don't add a third-party package repository to the guest without asking.
 
 ### Blueprints
 
@@ -106,7 +117,7 @@ A project adds its own under `blueprints.<name>`, which also replaces a built-in
 | `runtime` | `service`; `socket`; `scope`, the prefix of its systemd scopes; `importImage`, a command that takes a tar file. It gets `classConfig`, which belongs in its configuration. It needs an artifact of its own name that contains the folder `cni` with the standard CNI plugins |
 | `runtimeClass` | one key for each runtime it supports, such as `containerd`, with the text to add to that runtime's configuration |
 | `cni` | `manifest`, a file to apply, or null. It gets `podSubnet` |
-| `gpu` | none. It gets `count` and `resource`, and must offer that many devices of that name. The cluster is ready once it does |
+| `gpu` | `ready`, as in a blueprint. It gets `count` and `resource`, and must offer that many devices of that name. The cluster is ready once it does |
 
 `download` puts several files under one hash. Container images belong there too, in `images/node` or `images/control`, so that nodes pull nothing while they set up. Programs in an artifact's `bin` are linked into the guest's `PATH`.
 
@@ -124,7 +135,7 @@ flowchart LR
 - Containers get 10 seconds to stop at shutdown. The API server would otherwise take longer than `roost stop` waits.
 - CRI-O can't import images, so its bundle includes Ubuntu's `skopeo`.
 - gVisor on CRI-O runs `runsc` through a small wrapper. Its containerd shim, which gVisor's guide suggests, doesn't work with CRI-O 1.37.5: gVisor 20261214.0 and 20261221.0 speak a newer version of the protocol, and 20261123.0 rejects CRI-O's UTS namespaces.
-- Simulated GPUs come from [generic-device-plugin](https://github.com/squat/generic-device-plugin). It can offer any device file, so it should also suit the virtio GPU. It is a systemd service and not a DaemonSet, because the count can differ per role, and it restarts with the kubelet, which forgets its plugins.
+- Both GPU types use `device-plugin.nix`, which runs [generic-device-plugin](https://github.com/squat/generic-device-plugin). It can offer any device file. It is a systemd service and not a DaemonSet, because the count can differ per role, and it restarts with the kubelet, which forgets its plugins.
 - The default Kubernetes version has to be one that CRI-O has released too.
 
 Kata Containers could be the next runtime class. It needs `--nested`.
@@ -154,7 +165,7 @@ Running these tests inside `nix flake check` is out of scope: the build user wou
 
 ## krunkit facts
 
-These come from the source of krunkit 1.3.2 and libkrun 1.19.4, the docs of vmnet-helper 0.12.0, and testing on macOS 27.3.1. Check them again when versions change.
+These come from the source of krunkit 1.3.2 and libkrun 1.19.8, the docs of vmnet-helper 0.12.0, and testing on macOS 27.3.1. Check them again when versions change.
 
 - krunkit has no NAT of its own. `vmnet-run -- krunkit ...` passes the network as file descriptor 4: `--device virtio-net,type=unixgram,fd=4,mac=...`.
 - For the private network use `type=unixgram,path=<socket>`. `unixSocketPath=` turns on offloading, which a simple switch can't handle.
@@ -165,7 +176,9 @@ These come from the source of krunkit 1.3.2 and libkrun 1.19.4, the docs of vmne
 - The REST API treats `Stop` and `HardStop` the same, so shut down with `systemctl poweroff` over SSH.
 - Ubuntu doesn't log to krunkit's console by default. `console=hvc0` works from the second boot, so the first boot copies its journal to `/dev/hvc0`.
 - Memory is limited to 61440 MiB. Ubuntu doesn't boot with 512 MiB. `--nested` needs an M3 or newer.
-- The virtio GPU is always on and Ubuntu has drivers for it, but Vulkan (Venus) fails: the guest has 4 KiB pages, macOS maps memory in 16 KiB units, and libkrun rejects the mapping.
+- The virtio GPU is always on. Vulkan (Venus) shares memory with the Mac, which maps it in units of 16 KiB, while the guest has 4 KiB pages. libkrun tells the guest since 1.19.7, Linux understands it since 7.2, and Mesa 26.2.4 uses it. With anything older, Vulkan can't start.
+- Ubuntu's 64 KiB kernel doesn't boot.
+- The hardware clock counts on while the Mac sleeps. It can be set from the guest.
 
 ## Build order
 
@@ -175,7 +188,7 @@ Finish and verify each phase before starting the next.
 2. Fleets, the private network, and the k3s, etcd, Valkey and OpenSearch blueprints: done.
 3. `mkTest`, with the driver, isolation between runs, tunnels and cleanup: done.
 4. kubeadm, with both runtimes, gVisor and crun, all CNIs, certificate rotation and several control planes: done.
-5. GPU: simulated GPUs in kubeadm: done. Then the GPU type `virtio` (the real virtio GPU, Vulkan only), ready when `vulkaninfo --summary` shows Venus. That needs a decision first: a guest kernel with 16 KiB pages, or a patched Mesa. Don't add a third-party package repository without asking.
+5. GPU: simulated GPUs in kubeadm: done. The Mac's GPU through Vulkan, as the blueprint `gpu` and the GPU type `virtio`: done.
 6. Docs: a testing guide, a blueprint guide, and templates for a VM, k3s and a test.
 
 ## Verifying work
@@ -186,6 +199,7 @@ New files must be added with `git add` before the flake can see them. Start with
 - For a fleet: `up`, the service itself from the Mac, a restart of the whole fleet, and `rebuild` of a single node.
 - For `mkTest`, from a separate flake: a pass exits with 0, a failed assertion exits with 1 and saves logs, Ctrl-C leaves nothing running at any moment, also in the first second while VMs are booting, two runs at once both pass, and `--keep` works.
 - For kubeadm: `nix run .#tests.kubeadm-<name>`, with the names in `tests/kubeadm.nix`. A new option comes with a test.
+- For the GPU and the clock: `nix run .#tests.gpu` and `nix run .#tests.clock`.
 
 Afterwards look for leftovers with `pgrep -fl 'krunkit|vmnet-|roost-switch'`, and only kill processes that you started. Independent checks can run in parallel, but add up the guests' memory first. Report what you actually ran, and say so if something failed or was skipped.
 
