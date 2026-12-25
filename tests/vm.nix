@@ -34,4 +34,25 @@
           wait_for_correct_time(600)
     '';
   };
+
+  snapshot = mkTest {
+    name = "snapshot";
+    project.vms = {
+      old.snapshot = "20261214T000000Z";
+      default = { };
+      newest.snapshot = null;
+    };
+    testScript = ''
+      def nginx(node):
+          node.succeed("apt-get update")
+          return node.succeed("apt-cache policy nginx | awk '/Candidate/ { print $2 }'").strip()
+
+      start_all()
+      assert nginx(old) == "1.28.3-2ubuntu1.14"
+      default.succeed("apt-config dump APT::Snapshot | grep 20")
+      nginx(default)
+      newest.fail("apt-config dump APT::Snapshot | grep 20")
+      newest.succeed(f"dpkg --compare-versions {nginx(newest)} gt {nginx(old)}")
+    '';
+  };
 }

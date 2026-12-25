@@ -2,7 +2,7 @@
 # learns that only from Linux 7.2. Ubuntu's normal kernel is 7.0.
 { ... }: {
   config = _: {
-    packages = [ "linux-virtual-hwe-26.04-edge" "mesa-vulkan-drivers" "vulkan-tools" ];
+    packages = [ "linux-image-virtual-hwe-26.04-edge" "mesa-vulkan-drivers" "vulkan-tools" ];
     write_files = [{
       path = "/etc/udev/rules.d/90-roost-gpu.rules";
       content = ''SUBSYSTEM=="drm", KERNEL=="renderD*", MODE="0666"'' + "\n";

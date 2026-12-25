@@ -138,7 +138,7 @@ The VMs of a fleet boot at the same time. A service that needs another VM has to
 
 ## Files and programs
 
-`packages` installs from Ubuntu's repositories, over the internet, on the first boot. For a fixed version, or a program that Ubuntu doesn't have, download it with Nix and share it as an artifact:
+`packages` installs from Ubuntu's repositories, over the internet, on the first boot. The versions are those of the VM's [`snapshot` date](../README.md#package-versions). For another version, or a program that Ubuntu doesn't have, download it with Nix and share it as an artifact:
 
 ```nix
 artifacts.valkey = pkgs.fetchzip {

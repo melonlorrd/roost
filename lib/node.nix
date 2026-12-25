@@ -50,14 +50,23 @@ let
       ssh_authorized_keys = [ "@ROOST_SSH_KEY@" ];
     }];
     ssh_pwauth = false;
-    # Ubuntu doesn't log to krunkit's serial device. The grub setting works from the second boot, so
-    # the first one copies its journal there.
-    bootcmd = [ "cloud-init-per instance roost-console systemd-run --no-block --collect sh -c 'exec journalctl -b -f >/dev/hvc0'" ]
+    bootcmd = [
+      # cloud-init skips a config that it has applied before, even if there was another one in between.
+      "for i in /var/lib/cloud/instances/*; do [ $i -ef /var/lib/cloud/instance ] || rm -r $i; done"
+      # Ubuntu doesn't log to krunkit's serial device. The grub setting works from the second boot, so
+      # the first one copies its journal there.
+      "cloud-init-per instance roost-console systemd-run --no-block --collect sh -c 'exec journalctl -b -f >/dev/hvc0'"
+    ]
       ++ lib.optional hasData [ "sh" "-c" dataScript ];
     write_files = [
       {
         path = "/etc/default/grub.d/90-roost.cfg";
         content = ''GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0"'' + "\n";
+      }
+      # Written without a snapshot too, to replace the one of an earlier config.
+      {
+        path = "/etc/apt/apt.conf.d/50-roost-snapshot";
+        content = lib.optionalString (node.snapshot != null) ''APT::Snapshot "${node.snapshot}";'' + "\n";
       }
       # The VM's clock stands still while the Mac sleeps, but its hardware clock doesn't.
       {
@@ -162,6 +171,7 @@ let
 
   nodeJson = {
     inherit image notes;
+    inherit (node) snapshot;
     ready = checks "ready";
     fleetReady = checks "fleetReady";
     kubeconfig = if kubeconfigs == [ ] then null else lib.last kubeconfigs;

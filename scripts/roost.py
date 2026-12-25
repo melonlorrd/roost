@@ -28,6 +28,8 @@ SWITCH = Path(__file__).with_name("roost-switch.py")
 NIX = ["nix", "--extra-experimental-features", "nix-command flakes", "--option", "warn-dirty", "false"]
 GiB = 1 << 30
 BOOT_TIMEOUT = 180
+# cloud-init may download a lot, and ends by itself if something fails.
+SETUP_TIMEOUT = 1800
 READY_TIMEOUT = int(os.environ.get("ROOST_READY_TIMEOUT", 600))
 MAX_SOCKET_PATH = 103
 STATUS_ROW = "{:<20} {:<8} {:>4} {:>6}  {:<15} {:<12} {}"
@@ -51,7 +53,7 @@ usage: roost list                       every VM in the project and its state
 
 roost looks for roost.nix or flake.nix in this folder and its parents.
 Override with ROOST_FILE=<file.nix> or ROOST_FLAKE=<flake ref>.
-ROOST_READY_TIMEOUT sets how many seconds cloud-init and each ready check may take (default 600)."""
+ROOST_READY_TIMEOUT sets how many seconds each ready check may take (default 600)."""
 
 
 class Fail(Exception):
@@ -482,6 +484,9 @@ def boot(ctx, name, out):
     run(["nix-store", "--realise", out, "--add-root", folder / "result"], "nix-store")
 
     node = booted_config(ctx, name)
+    # apt silently installs the newest packages if the date is in the future.
+    if node["snapshot"] and node["snapshot"] > time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()):
+        raise Fail(f"{name}: snapshot {node['snapshot']} is in the future")
     mounts = [mount_source(ctx, name, source) for source in node["mounts"]]
     prepare_disks(ctx, name, node)
     prepare_seed(ctx, name, out / "cloud-init")
@@ -534,7 +539,7 @@ def wait_ready(ctx, name):
         code, out = ssh_run(ctx, name, "sudo cloud-init status --wait --long", remaining)
         return None if code == 255 else (code, out.lstrip("."))
 
-    code, out = poll(ctx, name, READY_TIMEOUT, cloud_init, "cloud-init is not done")
+    code, out = poll(ctx, name, SETUP_TIMEOUT, cloud_init, "cloud-init is not done")
     if code == 2:
         say(f"{name}: warning, cloud-init finished with recoverable errors:\n{out}")
     elif code:

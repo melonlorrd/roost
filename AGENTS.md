@@ -35,7 +35,7 @@ flowchart LR
 | Path | Contents |
 |---|---|
 | `flake.nix` | the `roost` package, `lib.mkProject`, `lib.mkTest`, the templates |
-| `images.nix` | the pinned Ubuntu image |
+| `images.nix` | the pinned Ubuntu image, and the date of the Ubuntu packages |
 | `krunkit.nix` | krunkit with a newer libkrun than nixpkgs gives it |
 | `lib/` | the steps above, `default.nix` (`mkProject`), `test.nix` (`mkTest`) and `util.nix` (merging cloud-config) |
 | `blueprints/` | built-in blueprints, one file or folder each, found by name |
@@ -83,7 +83,7 @@ A VM's clock stands still while the Mac sleeps, but its hardware clock doesn't. 
 
 ### Nix
 
-Nothing specific to a user goes in the Nix store. The user name, SSH key and MACs are placeholders that `roost up` fills in, which also lets one build serve many test runs. Pin every download by hash and use dated image URLs. Mistakes in a project must fail before boot, with a message that names the VM and the option.
+Nothing specific to a user goes in the Nix store. The user name, SSH key and MACs are placeholders that `roost up` fills in, which also lets one build serve many test runs. Pin every download by hash and use dated image URLs. Packages from Ubuntu are pinned by the date in `images.nix`: move it together with the image, and then run all tests. Mistakes in a project must fail before boot, with a message that names the VM and the option.
 
 Don't add a third-party package repository to the guest without asking.
 
@@ -180,12 +180,12 @@ Finish and verify each phase before starting the next.
 
 New files must be added with `git add` before the flake can see them. Start with `nix flake check --no-build`, then test on real VMs, with `ROOST_HOME` set to a temporary folder:
 
-- For a VM: `up`, `ssh`, `stop`, `up`, `rebuild` (a file in `/data` survives) and `destroy --data`.
+- For a VM: `up`, `ssh`, `stop`, `up`, `rebuild` (a file in `/data` survives) and `destroy --data`. Also change an option, `stop` and `up`, and change it back: both must take effect.
 - For a fleet: `up`, the service itself from the Mac, a restart of the whole fleet, and `rebuild` of a single node.
 - For `mkTest`, from a separate flake: a pass exits with 0, a failed assertion exits with 1 and saves logs, Ctrl-C leaves nothing running at any moment, also in the first second while VMs are booting, two runs at once both pass, and `--keep` works.
 - For kubeadm: `nix run .#tests.kubeadm-<name>`, with the names in `tests/kubeadm.nix`. A new option comes with a test.
 - For a template: `nix flake init -t <this folder>#<name>` in an empty folder, with the `roost` input pointing here, and then what the template is for.
-- For the GPU and the clock: `nix run .#tests.gpu` and `nix run .#tests.clock`.
+- For the GPU and the clock: `nix run .#tests.gpu` and `nix run .#tests.clock`. For pinned packages: `nix run .#tests.snapshot`.
 
 Afterwards look for leftovers with `pgrep -fl 'krunkit|vmnet-|roost-switch'`, and only kill processes that you started. Independent checks can run in parallel, but add up the guests' memory first. Report what you actually ran, and say so if something failed or was skipped.
 

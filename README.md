@@ -31,6 +31,7 @@ The `flake.nix` of `vm` looks like this:
       data.size = 20;
       mounts = [{ tag = "project"; source = "."; target = "/mnt/project"; }];
       cloudInit.packages = [ "build-essential" ];
+      snapshot = null; # always the newest Ubuntu packages
     };
   };
 }
@@ -216,9 +217,22 @@ The [testing guide](docs/testing.md) describes everything that a script can do, 
 | `mounts` | `[ ]` | Mac folders to share, each with a `tag`, `source` and `target` |
 | `cloudInit` | `{ }` | Extra [cloud-config](https://cloudinit.readthedocs.io/en/latest/reference/examples.html), merged last |
 | `blueprints` | `[ ]` | |
+| `snapshot` | a tested date | Date of the [Ubuntu packages](#package-versions) to install, or `null` for the newest |
 | `mtu` | `1280` | For the NAT interface |
 | `ip` | `null` | VMs only. DHCP, or a static address from 192.168.77.100 to .254 |
 | `count`, `roles` | | Fleets only |
+
+## Package versions
+
+roost pins everything it downloads itself. Packages from Ubuntu come from a [snapshot](https://snapshot.ubuntu.com) of its repositories on a fixed date, so that a new VM gets the same versions every time. The date moves only when you update roost or set your own:
+
+```nix
+vms.ci.snapshot = "20261214T000000Z";
+```
+
+The snapshot server can be slower than Ubuntu's normal one, which you notice with large packages. Security updates wait for the date as well. An everyday VM should therefore set `snapshot = null`, as the template does, and then gets the newest packages and Ubuntu's automatic updates. In a fleet, only the whole fleet can turn it off, not a single role.
+
+The date doesn't cover other package repositories you add, or container images. An earlier date doesn't downgrade an existing VM; `rebuild` does.
 
 ## Files
 

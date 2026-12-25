@@ -9,7 +9,10 @@ let
     (file: _: lib.nameValuePair (lib.removeSuffix ".nix" file) (import ../blueprints/${file}))
     (builtins.readDir ../blueprints);
 
-  eval = lib.evalModules { modules = [ ./options.nix project ]; };
+  eval = lib.evalModules {
+    specialArgs.images = import ../images.nix { inherit pkgs; };
+    modules = [ ./options.nix project ];
+  };
   topo = import ./topology.nix { inherit lib pkgs eval builtinBlueprints; };
   nodes = lib.mapAttrs (_: node: import ./node.nix { inherit lib pkgs node; fleet = topo.fleetOf node; }) topo.nodes;
 

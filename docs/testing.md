@@ -174,6 +174,10 @@ nix run .#e2e -- --keep
 
 At the end, this prints an SSH command for every VM, the kubeconfig if there is one, and the command that deletes the VMs. `roost runs` lists what earlier runs left behind, and `roost runs clean` deletes it. `nix run github:melonlorrd/roost -- runs` does the same without a project.
 
+## The same result next month
+
+A test should fail because of your change, not because something else was updated. roost pins the Ubuntu image, the blueprints' software and Ubuntu's packages, and your `flake.lock` pins roost. Container images are up to you: refer to them by digest, as in `nginx@sha256:...`, if a tag can move.
+
 ## In CI
 
 A test needs an Apple Silicon Mac with macOS 26 or later, Nix, and internet access. It exits with 0 or 1, and cleans up when it gets SIGTERM, so it needs nothing special from the CI system. Hosted macOS runners are usually VMs themselves and can't run other VMs, so plan for a Mac of your own.

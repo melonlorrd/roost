@@ -50,7 +50,7 @@ let
       tags = map (m: m.tag) c.mounts;
       bps = lib.unique c.blueprints;
       node = {
-        inherit (c) cpus memory disk mtu data mounts cloudInit;
+        inherit (c) cpus memory disk mtu snapshot data mounts cloudInit;
         settings = lib.genAttrs bps (settingsFor path c);
         blueprints = map (b: { name = b; inherit (blueprintFor where b) config; }) bps;
         # The address other nodes should use.

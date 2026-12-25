@@ -1,6 +1,6 @@
 # Any other attribute of a VM, fleet or role is a blueprint's settings (e.g. `hello.greeting`), checked in
 # topology.nix.
-{ lib, ... }:
+{ lib, images, ... }:
 let
   inherit (lib) mkOption types;
   opt = type: default: description: mkOption { inherit type default description; };
@@ -29,6 +29,7 @@ let
       memory = nodeOpt (types.ints.between 768 61440) 2048 "Memory in MiB. Ubuntu does not boot with 512; libkrun allows at most 61440.";
       disk = nodeOpt (types.ints.between 4 8192) 20 "OS disk size in GiB. Sparse; can grow but not shrink.";
       mtu = nodeOpt (types.ints.between 1280 1500) 1280 "MTU of the NAT interface. Larger packets can be dropped silently by macOS NAT.";
+      snapshot = nodeOpt (types.nullOr (types.strMatching "20[0-9]{6}T[0-9]{6}Z")) images.snapshot "Date of the Ubuntu packages to install, as in \"20261223T000000Z\". null = always the newest.";
       data = nodeOpt dataType { } "Data disk.";
       mounts = nodeOpt (types.listOf mountType) [ ] "Folders shared from the Mac.";
       cloudInit = opt (types.attrsOf types.anything) { } "Extra cloud-config, merged last: lists are appended, attribute sets merged.";
